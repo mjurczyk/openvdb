@@ -6,6 +6,7 @@ import { exampleMesh } from "../examples/mesh";
 import { exampleLevelSet } from "../examples/levelset";
 import { examplePoints } from "../examples/points";
 import { exampleSky } from "../examples/sky";
+import { exampleCreator } from "../examples/creator";
 import { scene, camera, renderer } from "../main";
 import { isPhone } from "./device";
 import { loadEnvironment, isEnvironmentObject } from "./resources";
@@ -30,6 +31,7 @@ export const demos = {
   levelset: (options) => exampleLevelSet(options),
   points: (options) => examplePoints(options),
   sky: (options) => exampleSky(options),
+  creator: (options) => exampleCreator(options),
 };
 
 // NOTE All demos share the environment. A demo change keeps it.
@@ -93,6 +95,7 @@ const guiBaseFields = () => [
           'Level Set': 'levelset',
           Points: 'points',
           Sky: 'sky',
+          'Create From Nodes': 'creator',
         },
         defaultValue: activeDemo,
         onChange: (value) => {
