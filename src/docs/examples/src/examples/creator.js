@@ -1,10 +1,12 @@
 import * as Three from 'three';
 import { renderer } from '../main';
 import { getController, setGuiFields, setDemoCleanup } from '../utils/gui';
+import { setLoading } from '../utils/loading';
 import { createSunHemiLights } from '../utils/lights';
 import { groundLevel } from '../utils/resources';
 import { compose, listTags, nodeAt, setTransform } from '../creator/composition';
 import { createEditor } from '../creator/editor';
+import { exportSimulation } from '../creator/export';
 import { createNodeGizmos } from '../creator/gizmos';
 import { scenes } from '../creator/scenes';
 import {
@@ -21,6 +23,8 @@ const applyDelay = 500;
 
 // NOTE Shows below the text when the composition has no error
 const hint = `Elements: ${listTags()}. Props are EmberGen node params. Click a node in the scene or in the text to transform it.`;
+
+const exportName = 'Export WVDB';
 
 // NOTE The composition stays when the user opens another demo and comes back
 let activeScene = Object.keys(scenes)[0];
@@ -63,11 +67,29 @@ const showValue = (id, value) => {
   }
 };
 
+const downloadFile = (bytes, name) => {
+  const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+  const link = document.createElement('a');
+
+  link.href = url;
+  link.download = name;
+  // NOTE Some browsers start the download only for a link in the document
+  document.body.append(link);
+  link.click();
+  link.remove();
+  // NOTE The download reads the URL after the click
+  setTimeout(() => URL.revokeObjectURL(url));
+};
+
 export const exampleCreator = ({ scene }) => {
   let simulation = null;
   // NOTE Graph document of the simulation, as JSON. The same graph does not build the simulation again.
   let simulationKey = null;
   let simulationStructure = null;
+  // NOTE Graph of the simulation that shows, with the newest node transforms
+  let simulationGraph = null;
+  // NOTE Stops a running export. null when no export runs.
+  let exportAbort = null;
   let applyTimer = null;
   let frameId = null;
   let active = true;
@@ -127,6 +149,7 @@ export const exampleCreator = ({ scene }) => {
       }
 
       simulationKey = key;
+      simulationGraph = graph;
       nodeGizmos.update(graph);
       editor.setMessage(hint);
       return;
@@ -146,6 +169,7 @@ export const exampleCreator = ({ scene }) => {
 
     simulation = next;
     simulationKey = key;
+    simulationGraph = graph;
     simulationStructure = structureOf(graph);
     simulation.setPlaybackSpeed(playbackSpeed);
     placeVolume(simulation);
@@ -208,6 +232,50 @@ export const exampleCreator = ({ scene }) => {
 
     showValue('frame', seekTarget ?? frame);
     showValue('time', seekTarget !== null ? 'Simulating...' : formatTime(time));
+  };
+
+  // NOTE Exports the frame that shows. The preview pauses on it.
+  const startExport = () => {
+    if (!ready || !simulation || exportAbort) {
+      return;
+    }
+
+    const { seekTarget, frame } = simulation.state;
+    const target = seekTarget ?? frame;
+    const controller = new AbortController();
+    const button = getController('export');
+
+    exportAbort = controller;
+    simulation.pause();
+    setLoading('creator-export', true);
+    button?.disable().name('Exporting... 0%');
+
+    exportSimulation(simulationGraph, target, renderer, {
+      signal: controller.signal,
+      onProgress: (fraction) =>
+        button?.name(
+          fraction < 1 ? `Exporting... ${Math.floor(fraction * 100)}%` : 'Writing WVDB...',
+        ),
+    })
+      .then((bytes) => downloadFile(bytes, `creator_frame_${String(target).padStart(4, '0')}.wvdb`))
+      .catch((error) => {
+        // NOTE The demo closed. Its cleanup stopped the export.
+        if (controller.signal.aborted) {
+          return;
+        }
+
+        console.error('Creator: could not export the simulation', error);
+        editor.setMessage(`Export: ${error.message}`, true);
+      })
+      .finally(() => {
+        if (controller.signal.aborted) {
+          return;
+        }
+
+        exportAbort = null;
+        setLoading('creator-export', false);
+        button?.enable().name(exportName);
+      });
   };
 
   let lastTime = performance.now();
@@ -295,6 +363,17 @@ export const exampleCreator = ({ scene }) => {
       ],
     },
     {
+      folder: 'Export',
+      children: [
+        {
+          // NOTE The frame that shows, simulated again at full quality
+          id: 'export',
+          name: exportName,
+          onClick: startExport,
+        },
+      ],
+    },
+    {
       folder: 'Scene',
       children: [lights.lightSetupField],
     },
@@ -308,6 +387,8 @@ export const exampleCreator = ({ scene }) => {
     active = false;
     cancelAnimationFrame(frameId);
     clearTimeout(applyTimer);
+    exportAbort?.abort();
+    setLoading('creator-export', false);
     simulation?.dispose();
     simulation = null;
     nodeGizmos.dispose();
@@ -323,6 +404,7 @@ export const exampleCreator = ({ scene }) => {
 
     if (renderer.isWebGLRenderer || renderer.backend?.isWebGLBackend) {
       editor.setMessage('The simulation needs WebGPU. This browser or renderer uses WebGL.', true);
+      getController('export')?.disable();
       return;
     }
 
