@@ -2,13 +2,15 @@ import { parseMarkup } from './markup';
 
 const shapeTags = ['Sphere', 'Cylinder', 'Ellipsoid', 'Box', 'Burst'];
 const forceTags = ['NoiseForce', 'LineForce', 'PointForce'];
+// NOTE Dropped files (files.js). They show in the scene and are not part of the simulation.
+const fileTags = ['Model', 'Volume'];
 
 // NOTE Elements of the composition. Each element is one node of the graph (sim/graph.js), its props are the node params.
 // NOTE pin: the input of the parent that the element connects to. children: the elements that can be inside.
 const elements = {
   Simulation: {
     type: 'Simulation',
-    children: ['Emitter', 'Collider', 'VolumeProcessing', ...forceTags],
+    children: ['Emitter', 'Collider', 'VolumeProcessing', ...forceTags, ...fileTags],
   },
   Emitter: { type: 'Emitter: Volume', pin: 'emitters', children: [...shapeTags, ...forceTags] },
   Collider: { type: 'Collider', pin: 'colliders', children: shapeTags },
@@ -22,12 +24,46 @@ const elements = {
   NoiseForce: { type: 'Force: Noise', pin: 'forces', children: [] },
   LineForce: { type: 'Force: Line', pin: 'forces', children: [] },
   PointForce: { type: 'Force: Point', pin: 'forces', children: [] },
+  // NOTE No pin: a file node has no connection
+  Model: { type: 'File: Model', isFile: true, children: [] },
+  Volume: { type: 'File: Volume', isFile: true, children: [] },
 };
+
+export const isFileNode = (node) => node.type.startsWith('File: ');
+
+// NOTE The graph without file nodes. File nodes have no connections.
+export const simulationGraphOf = (graph) => ({
+  ...graph,
+  nodes: graph.nodes.filter((node) => !isFileNode(node)),
+});
 
 export const listTags = (tags = Object.keys(elements)) => tags.map((tag) => `<${tag}>`).join(', ');
 
 const fail = (element, message) => {
   throw new Error(`Line ${element.line}: ${message}`);
+};
+
+const isVector = (value) =>
+  Array.isArray(value) && value.length === 3 && value.every((n) => typeof n === 'number');
+
+// NOTE file is the name of a dropped file. scale multiplies the size of the file content.
+const checkFileProps = (element, params) => {
+  Object.entries(params).forEach(([key, value]) => {
+    if (key === 'file') {
+      if (typeof value !== 'string' || value === '') fail(element, 'file must be a file name');
+    } else if (key === 'position' || key === 'rotation') {
+      if (!isVector(value)) fail(element, `${key} must be [x, y, z]`);
+    } else if (key === 'scale') {
+      if (!(typeof value === 'number' && value > 0))
+        fail(element, 'scale must be a number above 0');
+    } else {
+      fail(element, `<${element.tag}> has no prop "${key}". Use file, position, rotation, scale.`);
+    }
+  });
+
+  if (!('file' in params)) {
+    fail(element, `<${element.tag}> needs a file`);
+  }
 };
 
 // NOTE Markup to a graph document. Nesting makes the connections. Errors start with the line of the element.
@@ -62,6 +98,10 @@ export const compose = (source) => {
       params.type = definition.primitive;
     }
 
+    if (definition.isFile) {
+      checkFileProps(element, params);
+    }
+
     nodes.push({ id, type: definition.type, params });
 
     element.children.forEach((child) => {
@@ -81,9 +121,11 @@ export const compose = (source) => {
       const childId = addNode(child);
       const { pin } = elements[child.tag];
 
-      connections.push(
-        pin === 'simulation' ? { from: id, to: childId, pin } : { from: childId, to: id, pin },
-      );
+      if (pin) {
+        connections.push(
+          pin === 'simulation' ? { from: id, to: childId, pin } : { from: childId, to: id, pin },
+        );
+      }
     });
 
     return id;
@@ -130,9 +172,6 @@ const transformDigits = { position: 3, rotation: 1 };
 const formatVector = (values, digits) =>
   `[${values.map((value) => String(Number(value.toFixed(digits)))).join(', ')}]`;
 
-const isVector = (value) =>
-  Array.isArray(value) && value.length === 3 && value.every((n) => typeof n === 'number');
-
 // NOTE Sets one attribute and keeps the other text. A new attribute goes on its own line if the last attribute has one.
 const setAttribute = (source, element, name, text) => {
   const attribute = `${name}={${text}}`;
@@ -168,3 +207,40 @@ export const setTransform = (source, index, type, transform) =>
       ? text
       : setAttribute(text, element, name, value);
   }, source);
+
+// NOTE Adds a file element as the last child of <Simulation>, for example <Model file="tree.glb" position={[0, 0, 0]} />.
+// NOTE Throws if the text has a markup error. The new element is the last graph node.
+export const addFileElement = (source, tag, file, position) => {
+  const root = parseMarkup(source);
+
+  if (root.tag !== 'Simulation') {
+    fail(root, `the root element must be <Simulation>, not <${root.tag}>`);
+  }
+
+  const name = file.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const element = `<${tag} file="${name}" position={${formatVector(position, transformDigits.position)}} />`;
+  const lineStart = (at) => source.lastIndexOf('\n', at - 1) + 1;
+  const indentAt = (at) => source.slice(lineStart(at), at);
+
+  // NOTE <Simulation ... /> gets children and a closing tag
+  if (root.children.length === 0 && source.slice(root.end - 2, root.end) === '/>') {
+    const indent = indentAt(root.start);
+
+    return `${source.slice(0, root.end - 2).trimEnd()}>\n${indent}  ${element}\n${indent}</Simulation>${source.slice(root.end)}`;
+  }
+
+  const close = source.lastIndexOf('</', root.end);
+  const first = root.children[0];
+  const indent = first ? indentAt(first.start) : `${indentAt(root.start)}  `;
+  const childIndent = indent.trim() === '' ? indent : '  ';
+
+  // NOTE The closing tag on its own line: the element goes on a new line before it, after an empty line
+  if (indentAt(close).trim() === '') {
+    const at = lineStart(close);
+    const gap = first ? '\n' : '';
+
+    return `${source.slice(0, at)}${gap}${childIndent}${element}\n${source.slice(at)}`;
+  }
+
+  return `${source.slice(0, close)}\n${childIndent}${element}\n${source.slice(close)}`;
+};

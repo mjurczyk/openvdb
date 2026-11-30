@@ -4,13 +4,15 @@ import { camera, controls, renderer, scene } from '../main';
 import { createColliderGeometry } from './sim/colliderShape';
 import { resolveShapeNode } from './sim/graph';
 
-// NOTE Gizmos of the emitter, collider, force and shape nodes, in simulation space (meters).
+// NOTE Gizmos of the emitter, collider, force, shape and file nodes, in simulation space (meters).
 // NOTE A click selects a node. Its move and rotate handles transform it. A new click on the same place selects the next node.
 
 const colors = {
   emitter: 0xffa040,
   collider: 0xc0c8d4,
   force: 0x40d0ff,
+  model: 0xff70d0,
+  volume: 0x9cff5a,
   // NOTE Same as the active handle color
   selected: 0xffff00,
 };
@@ -32,7 +34,16 @@ const glyphs = {
   // NOTE Solid sphere, inside the point octahedron
   'Shape: Primitive': { size: 0.007, order: 5 },
   'Shape: Burst': { size: 0.007, order: 5 },
+  // NOTE Wire tetrahedron, larger than the collider cube
+  'File: Model': { size: 0.13, order: -1 },
+  // NOTE Three wire squares, larger than the collider cube
+  'File: Volume': { size: 0.13, order: -1 },
 };
+// NOTE Each file node has a larger glyph than the file nodes before it, and its name label higher.
+// NOTE Files at the same place stay apart.
+const fileGlyphStep = 0.03;
+// NOTE Height of the file name label, as a fraction of the longest domain side
+const labelSize = 0.03;
 // NOTE Lengths as fractions of the longest domain side: noise axes, point star, half of the force line
 const axisSize = 0.08;
 const starSize = 0.045;
@@ -55,6 +66,8 @@ const transformTypes = [
   'Force: Line',
   'Force: Noise',
   'Force: Point',
+  'File: Model',
+  'File: Volume',
 ];
 // NOTE Force: Point has a position only
 const canRotate = (type) => type !== 'Force: Point';
@@ -91,6 +104,47 @@ const edgeLines = (geometry) => {
 };
 
 const boxLines = (size) => edgeLines(new Three.BoxGeometry(size.x, size.y, size.z));
+
+// NOTE Square in the plane of axes a and b, as line segment points
+const squareLines = (half, a, b) => {
+  const corners = [
+    [-1, -1],
+    [1, -1],
+    [1, 1],
+    [-1, 1],
+  ].map(([u, v]) => {
+    const point = new Three.Vector3();
+    point[a] = u * half;
+    point[b] = v * half;
+    return point;
+  });
+
+  return corners.flatMap((corner, index) => [corner, corners[(index + 1) % corners.length]]);
+};
+
+// NOTE Text on a canvas texture. The label shows the file name of a file node.
+const createLabelTexture = (text) => {
+  const fontSize = 48;
+  const font = `${fontSize}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
+  const canvas = document.createElement('canvas');
+  const context = canvas.getContext('2d');
+
+  context.font = font;
+  canvas.width = Math.ceil(context.measureText(text).width) + fontSize / 2;
+  canvas.height = Math.round(fontSize * 1.4);
+  // NOTE A new canvas size clears the font
+  context.font = font;
+  context.textBaseline = 'middle';
+  context.fillStyle = 'rgba(0, 0, 0, 0.55)';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.fillStyle = '#ffffff';
+  context.fillText(text, fontSize / 4, canvas.height / 2);
+
+  const texture = new Three.CanvasTexture(canvas);
+  texture.colorSpace = Three.SRGBColorSpace;
+
+  return texture;
+};
 
 const cylinderLines = (radius, height) => {
   const radii = new Three.Vector3(radius, 0, radius);
@@ -176,7 +230,7 @@ export const createNodeGizmos = ({ onTransform }) => {
   const pointer = new Three.Vector2();
   const pickMaterial = new Three.MeshBasicMaterial({ visible: false });
   let graph = null;
-  // NOTE { object, type, color, materials, geometries, pickables } of each graph node
+  // NOTE { object, type, color, materials, geometries, textures, pickables, outline } of each graph node
   let nodes = [];
   let selected = null;
   let pointerDown = null;
@@ -184,10 +238,12 @@ export const createNodeGizmos = ({ onTransform }) => {
   scene.add(group);
 
   const disposeNodes = () => {
-    nodes.forEach(({ object, materials, geometries }) => {
+    nodes.forEach(({ object, materials, geometries, textures, outline }) => {
       object.removeFromParent();
       materials.forEach((material) => material.dispose());
       geometries.forEach((geometry) => geometry.dispose());
+      textures.forEach((texture) => texture.dispose());
+      outline?.geometries.forEach((geometry) => geometry.dispose());
     });
 
     nodes = [];
@@ -201,7 +257,10 @@ export const createNodeGizmos = ({ onTransform }) => {
       color: colors[role],
       materials: [],
       geometries: [],
+      textures: [],
       pickables: [],
+      // NOTE File nodes: { objects, geometries, box } of the content box
+      outline: null,
     };
 
     if (!role) {
@@ -214,7 +273,7 @@ export const createNodeGizmos = ({ onTransform }) => {
     entry.materials.push(lineMaterial, meshMaterial);
 
     const glyph = glyphs[node.type];
-    const radius = glyph.size * size;
+    const radius = (glyph.size + fileGlyphStep * (node.fileIndex ?? 0)) * size;
 
     const add = (child, geometry, isPickable = true) => {
       child.renderOrder = renderOrder + glyph.order;
@@ -269,6 +328,34 @@ export const createNodeGizmos = ({ onTransform }) => {
         ...axisLines(axisSize * size),
       ]);
       addPickSphere();
+    } else if (node.type === 'File: Model' || node.type === 'File: Volume') {
+      addLines(
+        node.type === 'File: Model'
+          ? edgeLines(new Three.TetrahedronGeometry(radius))
+          : [
+              ...squareLines(radius * 0.8, 'x', 'y'),
+              ...squareLines(radius * 0.8, 'y', 'z'),
+              ...squareLines(radius * 0.8, 'x', 'z'),
+            ],
+      );
+      addPickSphere();
+
+      // NOTE The file name above the glyph. Its color follows the selection, as the glyph.
+      const texture = createLabelTexture(node.params.file);
+      const spriteMaterial = new Three.SpriteMaterial({
+        ...material,
+        map: texture,
+        color: entry.color,
+      });
+      const label = new Three.Sprite(spriteMaterial);
+      const height = labelSize * size;
+      label.center.set(0.5, 0);
+      label.scale.set((height * texture.image.width) / texture.image.height, height, 1);
+      label.position.y = radius * 1.1;
+      label.renderOrder = renderOrder + glyph.order;
+      object.add(label);
+      entry.materials.push(spriteMaterial);
+      entry.textures.push(texture);
     } else if (node.type === 'Emitter: Volume') {
       addLines(edgeLines(new Three.OctahedronGeometry(radius)));
       addPickSphere();
@@ -280,16 +367,67 @@ export const createNodeGizmos = ({ onTransform }) => {
     return entry;
   };
 
+  // NOTE Outline of the file content box (node space). A click inside the box selects the file node.
+  const setOutline = (entry, index, box) => {
+    const { outline } = entry;
+
+    if (outline?.box?.equals(box) || (!outline && !box)) {
+      return;
+    }
+
+    if (outline) {
+      outline.objects.forEach((child) => child.removeFromParent());
+      outline.geometries.forEach((geometry) => geometry.dispose());
+      entry.pickables = entry.pickables.filter((child) => !outline.objects.includes(child));
+      entry.outline = null;
+    }
+
+    if (!box) {
+      return;
+    }
+
+    const glyph = glyphs[entry.type];
+    const size = box.getSize(new Three.Vector3());
+    const center = box.getCenter(new Three.Vector3());
+    const lineGeometry = new Three.BufferGeometry().setFromPoints(boxLines(size));
+    const pickGeometry = new Three.BoxGeometry(size.x, size.y, size.z);
+    const lines = new Three.LineSegments(lineGeometry, entry.materials[0]);
+    const pick = new Three.Mesh(pickGeometry, pickMaterial);
+
+    [lines, pick].forEach((child) => {
+      child.position.copy(center);
+      child.renderOrder = renderOrder + glyph.order;
+      entry.object.add(child);
+    });
+    pick.userData.nodeIndex = index;
+    entry.pickables.push(pick);
+    entry.outline = {
+      objects: [lines, pick],
+      geometries: [lineGeometry, pickGeometry],
+      box: box.clone(),
+    };
+  };
+
   // NOTE Shapes have the color of their emitter or collider
   const roleOf = (node, parent) => {
     if (node.type === 'Emitter: Volume') return 'emitter';
     if (node.type === 'Collider') return 'collider';
     if (node.type.startsWith('Force:')) return 'force';
+    if (node.type === 'File: Model') return 'model';
+    if (node.type === 'File: Volume') return 'volume';
     if (node.type.startsWith('Shape:')) {
       return parent?.type === 'Emitter: Volume' ? 'emitter' : 'collider';
     }
     return null;
   };
+
+  // NOTE Content box of each file node by node index, null while the file loads
+  const setBounds = (bounds) =>
+    nodes.forEach((entry, index) => {
+      if (entry.type.startsWith('File:') && entry.materials.length > 0) {
+        setOutline(entry, index, bounds[index] ?? null);
+      }
+    });
 
   const gizmos = gizmoModes.map(({ mode, size }) => {
     const gizmo = new TransformControls(camera, renderer.domElement);
@@ -422,22 +560,31 @@ export const createNodeGizmos = ({ onTransform }) => {
     select,
 
     // NOTE New gizmos for a new graph. size is the longest domain side in meters. The selection stays on the same node.
-    build: (nextGraph, size) => {
+    // NOTE bounds: content box of each file node by node index (setBounds)
+    build: (nextGraph, size, bounds = []) => {
       const keep = selected !== null && nextGraph.nodes[selected]?.type === nodes[selected]?.type;
       const parents = parentsOf(nextGraph);
 
       disposeNodes();
       graph = nextGraph;
+      let fileIndex = 0;
       nodes = graph.nodes.map((node, index) =>
-        createNode({ ...node, index }, roleOf(node, graph.nodes[parents[index]]), size),
+        createNode(
+          { ...node, index, fileIndex: node.type.startsWith('File:') ? fileIndex++ : 0 },
+          roleOf(node, graph.nodes[parents[index]]),
+          size,
+        ),
       );
       nodes.forEach(({ object }, index) => {
         (parents[index] === null ? group : nodes[parents[index]].object).add(object);
         placeNode(object, graph.nodes[index]);
       });
 
+      setBounds(bounds);
       select(keep ? selected : null);
     },
+
+    setBounds,
 
     // NOTE The same nodes with new transforms. The dragged gizmo stays under the pointer.
     update: (nextGraph) => {

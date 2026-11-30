@@ -18,7 +18,7 @@ const PREVIEW_SIZE = 64;
 // NOTE Optical depth of grid value 1.0 across the longest domain side. An atmosphere uses the cloud water extinction.
 const SMOKE_EXTINCTION = 1000;
 // NOTE Flames grid value 0 to 1 as temperature, with the emission values of the Rendering Frame explosion
-const FLAME_PROPS = { temperatureRange: [600, 7000], emissiveIntensity: 25 };
+export const FLAME_PROPS = { temperatureRange: [600, 7000], emissiveIntensity: 25 };
 // NOTE Values of a resolved shape or force that come from the node transforms
 const PLACEMENT_KEYS = ['position', 'inverseRotation', 'rotation', 'axis'];
 
