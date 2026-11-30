@@ -25,6 +25,22 @@ export const fileTagOf = (name) => tagsByExtension[name.split('.').pop().toLower
 export const addDroppedFiles = (files) =>
   files.forEach((file) => droppedFiles.set(file.name, file));
 
+export const getDroppedFile = (name) => droppedFiles.get(name);
+
+export const listDroppedFiles = () => [...droppedFiles.values()];
+
+// NOTE Files that the page did not keep in IndexedDB (storage.js), by name: the message for the user
+let notKeptFiles = {};
+
+export const getNotKeptFiles = () => notKeptFiles;
+
+export const setNotKeptFiles = (reasons) => {
+  notKeptFiles = reasons;
+};
+
+// NOTE Error of a file that is not dropped in this page
+const missingFileError = (name) => notKeptFiles[name] ?? `drop "${name}" onto the window`;
+
 // NOTE Geometries, materials and textures of a loaded model. Copies of the model use the same ones.
 const disposeModel = (object) =>
   object.traverse(({ geometry, material }) => {
@@ -182,7 +198,7 @@ export const createFileNodes = ({ scene, onChange }) => {
       box: null,
       // NOTE Collider boxes of a model in content space, made on the first request
       colliderBoxes: null,
-      error: source ? null : `drop "${name}" onto the window`,
+      error: source ? null : missingFileError(name),
       disposed: false,
       dispose: () => {},
     };
@@ -266,10 +282,20 @@ export const createFileNodes = ({ scene, onChange }) => {
       }));
     },
 
-    errors: () =>
-      entries
-        .filter(({ error }) => error)
-        .map(({ type, id, error }) => `${type} "${id}": ${error}`),
+    // NOTE A resource of a model (.bin, texture) that was not kept shows while the scene has a model
+    errors: () => {
+      const hasModel = entries.some(({ type }) => type === 'File: Model');
+      const resources = Object.entries(notKeptFiles)
+        .filter(([name]) => hasModel && !fileTagOf(name) && !droppedFiles.has(name))
+        .map(([, reason]) => `Resource: ${reason}`);
+
+      return [
+        ...entries
+          .filter(({ error }) => error)
+          .map(({ type, id, error }) => `${type} "${id}": ${error}`),
+        ...resources,
+      ];
+    },
 
     dispose: () => {
       entries.forEach(disposeEntry);
