@@ -3,8 +3,9 @@ import { renderer } from '../main';
 import { getController, setGuiFields, setDemoCleanup } from '../utils/gui';
 import { createSunHemiLights } from '../utils/lights';
 import { groundLevel } from '../utils/resources';
-import { compose, listTags } from '../creator/composition';
+import { compose, listTags, nodeAt, setTransform } from '../creator/composition';
 import { createEditor } from '../creator/editor';
+import { createNodeGizmos } from '../creator/gizmos';
 import { scenes } from '../creator/scenes';
 import {
   SimulationVolume,
@@ -19,7 +20,7 @@ const displaySize = 100.0;
 const applyDelay = 500;
 
 // NOTE Shows below the text when the composition has no error
-const hint = `Elements: ${listTags()}. Props are EmberGen node params.`;
+const hint = `Elements: ${listTags()}. Props are EmberGen node params. Click a node in the scene or in the text to transform it.`;
 
 // NOTE The composition stays when the user opens another demo and comes back
 let activeScene = Object.keys(scenes)[0];
@@ -31,6 +32,25 @@ const formatTime = (seconds) => {
   const whole = Math.floor(seconds);
 
   return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`;
+};
+
+// NOTE The graph without node ids, positions and rotations. The same structure moves the simulation nodes.
+// NOTE The simulation is not built again.
+const structureOf = (graph) => {
+  const indices = new Map(graph.nodes.map((node, index) => [node.id, index]));
+
+  return JSON.stringify({
+    timeline: graph.timeline,
+    nodes: graph.nodes.map(({ type, params: { position, rotation, ...params } }) => ({
+      type,
+      params,
+    })),
+    connections: graph.connections.map(({ from, to, pin }) => [
+      indices.get(from),
+      indices.get(to),
+      pin,
+    ]),
+  });
 };
 
 // NOTE Shows a value in a GUI field without its onChange
@@ -47,6 +67,7 @@ export const exampleCreator = ({ scene }) => {
   let simulation = null;
   // NOTE Graph document of the simulation, as JSON. The same graph does not build the simulation again.
   let simulationKey = null;
+  let simulationStructure = null;
   let applyTimer = null;
   let frameId = null;
   let active = true;
@@ -96,6 +117,21 @@ export const exampleCreator = ({ scene }) => {
       return;
     }
 
+    // NOTE Only positions or rotations changed: the simulation goes on with the nodes at their new place
+    if (simulation && structureOf(graph) === simulationStructure) {
+      try {
+        simulation.setTransforms(graph);
+      } catch (error) {
+        editor.setMessage(error.message, true);
+        return;
+      }
+
+      simulationKey = key;
+      nodeGizmos.update(graph);
+      editor.setMessage(hint);
+      return;
+    }
+
     try {
       next = new SimulationVolume(graph);
     } catch (error) {
@@ -110,9 +146,14 @@ export const exampleCreator = ({ scene }) => {
 
     simulation = next;
     simulationKey = key;
+    simulationStructure = structureOf(graph);
     simulation.setPlaybackSpeed(playbackSpeed);
     placeVolume(simulation);
     scene.add(simulation.object);
+
+    const size = simulation.bbox.getSize(new Three.Vector3());
+    placeVolume({ object: nodeGizmos.group, bbox: simulation.bbox });
+    nodeGizmos.build(graph, Math.max(size.x, size.y, size.z));
 
     getController('frame')?.max(simulation.state.frameCount);
     showPreviewGrid();
@@ -129,6 +170,31 @@ export const exampleCreator = ({ scene }) => {
     onInput: (text) => {
       composition = text;
       scheduleApply();
+    },
+    // NOTE The caret in the text of a node selects its gizmo
+    onCaret: (offset) => nodeGizmos.select(nodeAt(composition, offset)),
+  });
+
+  // NOTE A gizmo drag writes the node position and rotation to the text, and the simulation follows at once
+  const nodeGizmos = createNodeGizmos({
+    onTransform: (index, type, transform) => {
+      let text = null;
+
+      try {
+        text = setTransform(composition, index, type, transform);
+      } catch {
+        // NOTE The text has a markup error. The text and the simulation stay.
+        return;
+      }
+
+      if (text === composition) {
+        return;
+      }
+
+      composition = text;
+      editor.setValue(text);
+      clearTimeout(applyTimer);
+      apply();
     },
   });
 
@@ -244,6 +310,7 @@ export const exampleCreator = ({ scene }) => {
     clearTimeout(applyTimer);
     simulation?.dispose();
     simulation = null;
+    nodeGizmos.dispose();
     editor.dispose();
   });
 

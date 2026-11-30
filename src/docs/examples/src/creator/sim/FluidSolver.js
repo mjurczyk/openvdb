@@ -81,7 +81,9 @@ export class FluidSolver {
   // NOTE Occupancy and pack kernels of each output channel, made on the first read
   packNodes = new Map();
   createPackNodes;
-  // NOTE Collider mask, coarse collider masks, then the start state
+  // NOTE Collider mask and coarse collider masks
+  solidNodes;
+  // NOTE Collider masks, then the start state
   resetNodes;
   // NOTE Storage buffers. Their GPU memory is freed only by an explicit dispose.
   buffers;
@@ -100,6 +102,8 @@ export class FluidSolver {
   substepCount = 0;
   // NOTE New buffers are zero. The first step sets the detail texture coordinates first.
   needsReset = true;
+  // NOTE A collider moved. The next step builds the collider masks again.
+  needsSolid = false;
 
   constructor(config) {
     const [nx, ny, nz] = config.voxelCount;
@@ -149,7 +153,7 @@ export class FluidSolver {
     const coordTempB = instancedArray(count, 'vec4');
     // NOTE 1 where the output value is above 0 within one voxel. The upscaler skips the noise elsewhere.
     const occupancy = instancedArray(count, 'float');
-    // NOTE 1 inside Collider shapes, 0 in fluid. Built at reset (colliders are static).
+    // NOTE 1 inside Collider shapes, 0 in fluid. Built at reset, and again after a collider moves.
     const solid = instancedArray(count, 'float');
     // NOTE 4 bytes in each uint. The last uint is padded when the output count is not a multiple of 4.
     const packedCount = Math.ceil(this.outputCount / 4);
@@ -306,10 +310,12 @@ export class FluidSolver {
       return acceleration.mul(falloff.mul(force.activity));
     };
 
-    // NOTE Acceleration of a Force: Noise in m/s². Fractal noise in world space, or its curl (divergence-free swirl).
+    // NOTE Acceleration of a Force: Noise in m/s². Fractal noise in node space, or its curl (divergence-free swirl).
+    // NOTE The node rotation turns the result back to world space.
     const noiseForce = (force, world) => {
       const seed = vec3(force.seed * 17.31, force.seed * -9.13, force.seed * 5.71);
-      const position = world
+      const local = uniform(force.inverseRotation).mul(world.sub(uniform(force.position)));
+      const position = local
         .div(force.scale)
         .add(seed)
         .add(vec3(this.time.mul(force.animationSpeed)));
@@ -325,7 +331,9 @@ export class FluidSolver {
       } else {
         value = field(vec3(0));
       }
-      return value.add(force.bias).mul(force.amplitude * force.activity);
+      return uniform(force.rotation).mul(
+        value.add(force.bias).mul(force.amplitude * force.activity),
+      );
     };
 
     // NOTE Acceleration of a Force: Point in m/s², away from the point
@@ -873,7 +881,8 @@ export class FluidSolver {
       coordA.element(instanceIndex).assign(position);
       coordB.element(instanceIndex).assign(position);
     })().compute(count);
-    this.resetNodes = [computeSolid, ...pressureSolver.setupNodes, resetState];
+    this.solidNodes = [computeSolid, ...pressureSolver.setupNodes];
+    this.resetNodes = [...this.solidNodes, resetState];
 
     // NOTE A Burst collider changes in time: its solid mask is built again before each step
     const movingSolid = config.colliders.some((collider) =>
@@ -943,9 +952,18 @@ export class FluidSolver {
     this.weightA.value = 1 - Math.abs(2 * phase - 1);
   }
 
+  // NOTE Call after the collider shapes move
+  updateColliders() {
+    this.needsSolid = true;
+  }
+
   // NOTE One frame: stepsPerFrame solver steps
   step(renderer) {
     if (this.needsReset) this.reset(renderer);
+    if (this.needsSolid) {
+      renderer.compute(this.solidNodes);
+      this.needsSolid = false;
+    }
     const { stepsPerFrame, timestep } = this.config;
     for (let i = 0; i < stepsPerFrame; i++) {
       const time = this.elapsed + i / (timestep * stepsPerFrame);
@@ -963,6 +981,7 @@ export class FluidSolver {
     this.stepCount = 0;
     this.substepCount = 0;
     this.needsReset = false;
+    this.needsSolid = false;
   }
 
   // NOTE 8-bit output grid of each voxel, x fastest. Same layout as FrameVolume raw data.

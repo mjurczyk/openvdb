@@ -118,10 +118,10 @@ const nodeProps = {
       'temperature',
       'vaporEmissionMethod',
       'vapor',
-    ],
-    unsupported: [
       'position',
       'rotation',
+    ],
+    unsupported: [
       'emissionGradient',
       'smokeColor',
       'additionalPressureRate',
@@ -181,15 +181,10 @@ const nodeProps = {
       'bias',
       'animationSpeed',
       'curlNoise',
-    ],
-    unsupported: [
-      'tetherMaskShapes',
-      'showForceMask',
-      'mode',
       'position',
       'rotation',
-      ...transformProps,
     ],
+    unsupported: ['tetherMaskShapes', 'showForceMask', 'mode', ...transformProps],
   },
   'Force: Point': {
     supported: [
@@ -220,13 +215,11 @@ const nodeProps = {
     ],
   },
   Collider: {
-    supported: [],
+    supported: ['position', 'rotation'],
     unsupported: [
       'colliderActivity',
       'ignoreCollisions',
       'mode',
-      'position',
-      'rotation',
       'velocityTransfer',
       'showCollider',
       'shadowCaster',
@@ -421,19 +414,48 @@ const emissionModes = {
 const percent = (value, fallback) => (value ?? fallback) / 100;
 const activityOf = (value) => (value === false ? 0 : 1);
 
-const toQuaternion = (rotation = [0, 0, 0]) =>
+const toQuaternion = (rotation) =>
   new Quaternion().setFromEuler(
     new Euler(...rotation.map((degrees) => MathUtils.degToRad(degrees)), 'XYZ'),
   );
 
-const placementOf = (params) => ({
-  position: new Vector3(...(params.position ?? [0, 0, 0])),
-  inverseRotation: new Matrix3().setFromMatrix4(
-    new Matrix4().makeRotationFromQuaternion(toQuaternion(params.rotation).invert()),
-  ),
-});
+// NOTE position and rotation are [x, y, z] numbers. No value: [0, 0, 0].
+const vectorOf = (node, key) => {
+  const value = node.params[key] ?? [0, 0, 0];
+  if (!Array.isArray(value) || value.length !== 3 || !value.every((n) => typeof n === 'number')) {
+    throw new Error(`${node.type} "${node.id}": ${key} must be [x, y, z]`);
+  }
+  return value;
+};
 
-const resolveShape = (node) => {
+// NOTE Node space to the space of its parent: position in meters, rotation in degrees
+const nodeMatrix = (node) =>
+  new Matrix4().compose(
+    new Vector3(...vectorOf(node, 'position')),
+    toQuaternion(vectorOf(node, 'rotation')),
+    new Vector3(1, 1, 1),
+  );
+
+// NOTE World position and rotation of a node. The parent is the emitter or collider root of the node, or the world.
+const placementOf = (node, parent) => {
+  const position = new Vector3();
+  const quaternion = new Quaternion();
+  parent.clone().multiply(nodeMatrix(node)).decompose(position, quaternion, new Vector3());
+  return { position, quaternion };
+};
+
+// NOTE World to node space, for the solver
+const inverseRotationOf = (quaternion) =>
+  new Matrix3().setFromMatrix4(
+    new Matrix4().makeRotationFromQuaternion(quaternion.clone().invert()),
+  );
+
+const shapePlacementOf = (node, parent) => {
+  const { position, quaternion } = placementOf(node, parent);
+  return { position, inverseRotation: inverseRotationOf(quaternion) };
+};
+
+const resolveShape = (node, parent) => {
   const { params } = node;
   const documentedTypes = [
     'roundedBox',
@@ -456,7 +478,7 @@ const resolveShape = (node) => {
     ['sphere', 'cylinder', 'ellipsoid', 'box'],
     'sphere',
   );
-  const placement = placementOf(params);
+  const placement = shapePlacementOf(node, parent);
   if (type === 'box') {
     const size = params.size;
     if (!Array.isArray(size) || size.length !== 3)
@@ -510,7 +532,7 @@ const randomOf = (seed) => {
   };
 };
 
-const resolveBurst = (node) => {
+const resolveBurst = (node, parent) => {
   const { params } = node;
   if (['cylinder', 'ring', 'hollowSphere', 'spike'].includes(params.shapeType)) {
     throw new Error(
@@ -634,20 +656,27 @@ const resolveBurst = (node) => {
   });
   const single = emissionType === 'singleBurst';
   return {
-    ...placementOf(params),
+    ...shapePlacementOf(node, parent),
     type: 'burst',
     burst: {
       // NOTE A single burst without trigger never starts
       spheres: single && params.trigger === false ? [] : spheres,
       period: single ? 0 : burstDuration + Math.max(0, params.burstInterval ?? 0),
+      // NOTE Spawn area of the spheres, in shape space
+      area: {
+        shape: distribution.startsWith('box') ? 'box' : 'ellipsoid',
+        size: half.clone().multiplyScalar(2),
+      },
     },
   };
 };
 
-const resolveShapeNode = (node) =>
-  node.type === 'Shape: Burst' ? resolveBurst(node) : resolveShape(node);
+// NOTE Without a parent, the shape is in the world. Emitter and collider shapes are in the root space of their node.
+export const resolveShapeNode = (node, parent = new Matrix4()) =>
+  node.type === 'Shape: Burst' ? resolveBurst(node, parent) : resolveShape(node, parent);
 
-const resolveForce = (node) => {
+const resolveForce = (node, parent) => {
+  const { position, quaternion } = placementOf(node, parent);
   if (node.type === 'Force: Point') {
     const { params } = node;
     const falloff = oneOf(
@@ -667,7 +696,7 @@ const resolveForce = (node) => {
     return {
       type: 'point',
       activity: activityOf(params.forceActivity),
-      position: new Vector3(...(params.position ?? [0, 0, 0])),
+      position,
       repel: params.repelStrength ?? 0,
       falloff:
         falloff === 'none'
@@ -686,6 +715,10 @@ const resolveForce = (node) => {
     return {
       type: 'noise',
       activity: activityOf(params.forceActivity),
+      // NOTE The noise field moves and turns with the node
+      position,
+      inverseRotation: inverseRotationOf(quaternion),
+      rotation: new Matrix3().setFromMatrix4(new Matrix4().makeRotationFromQuaternion(quaternion)),
       scale: params.scale ?? 1,
       seed: params.seed ?? 0,
       octaves: Math.max(1, Math.round(params.octaves ?? 3)),
@@ -702,8 +735,8 @@ const resolveForce = (node) => {
   return {
     type: 'line',
     activity: activityOf(params.forceActivity),
-    position: new Vector3(...(params.position ?? [0, 0, 0])),
-    axis: new Vector3(0, 1, 0).applyQuaternion(toQuaternion(params.rotation)),
+    position,
+    axis: new Vector3(0, 1, 0).applyQuaternion(quaternion),
     push: params.pushStrength ?? 0,
     twist: params.twistStrength ?? 0,
     repel: params.repelStrength ?? 0,
@@ -799,11 +832,14 @@ export const resolveGraph = (document) => {
     if (!valid) throw new Error(`Graph: ${source.type} cannot connect to ${target.type} "${pin}"`);
   });
 
-  const forcesOf = (target) => inputs(target, 'forces').map((node) => resolveForce(node));
+  const forcesOf = (target, parent = new Matrix4()) =>
+    inputs(target, 'forces').map((node) => resolveForce(node, parent));
 
   const emitters = inputs(simulation.id, 'emitters').map((node) => {
     const emitter = node;
-    const shapes = inputs(emitter.id, 'shapes').map((shape) => resolveShapeNode(shape));
+    // NOTE Emitter root: the shapes and forces of the emitter move and turn with it
+    const root = nodeMatrix(emitter);
+    const shapes = inputs(emitter.id, 'shapes').map((shape) => resolveShapeNode(shape, root));
     if (shapes.length === 0) throw new Error(`Emitter "${emitter.id}": connect a shape`);
 
     const params = emitter.params;
@@ -831,7 +867,7 @@ export const resolveGraph = (document) => {
         mode: method('vaporEmissionMethod', 'noEmission'),
         target: (params.vapor ?? 0) / 1000,
       },
-      forces: forcesOf(emitter.id),
+      forces: forcesOf(emitter.id, root),
     };
   });
 
@@ -977,7 +1013,9 @@ export const resolveGraph = (document) => {
     emitters,
     forces: forcesOf(simulation.id),
     colliders: inputs(simulation.id, 'colliders').map((collider) => {
-      const shapes = inputs(collider.id, 'shapes').map((shape) => resolveShapeNode(shape));
+      // NOTE Collider root: the shapes of the collider move and turn with it
+      const root = nodeMatrix(collider);
+      const shapes = inputs(collider.id, 'shapes').map((shape) => resolveShapeNode(shape, root));
       if (shapes.length === 0) throw new Error(`Collider "${collider.id}": connect a shape`);
       return { shapes };
     }),

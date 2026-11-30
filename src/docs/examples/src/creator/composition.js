@@ -105,3 +105,66 @@ export const compose = (source) => {
     connections,
   };
 };
+
+// NOTE Elements in the order of the graph nodes: each element, then its children
+const flatten = (element) => [element, ...element.children.flatMap(flatten)];
+
+// NOTE Index of the graph node of the innermost element at a source offset. null outside elements or on an error.
+export const nodeAt = (source, offset) => {
+  let elements = null;
+
+  try {
+    elements = flatten(parseMarkup(source));
+  } catch {
+    return null;
+  }
+
+  const index = elements.findLastIndex(({ start, end }) => offset >= start && offset <= end);
+
+  return index === -1 ? null : index;
+};
+
+// NOTE Meters to the millimeter, degrees to a tenth
+const transformDigits = { position: 3, rotation: 1 };
+
+const formatVector = (values, digits) =>
+  `[${values.map((value) => String(Number(value.toFixed(digits)))).join(', ')}]`;
+
+const isVector = (value) =>
+  Array.isArray(value) && value.length === 3 && value.every((n) => typeof n === 'number');
+
+// NOTE Sets one attribute and keeps the other text. A new attribute goes on its own line if the last attribute has one.
+const setAttribute = (source, element, name, text) => {
+  const attribute = `${name}={${text}}`;
+  const range = element.propRanges[name];
+
+  if (range) {
+    return source.slice(0, range[0]) + attribute + source.slice(range[1]);
+  }
+
+  const at = element.propsEnd;
+  const last = Object.values(element.propRanges).at(-1);
+  const indent = last ? source.slice(source.lastIndexOf('\n', last[0] - 1) + 1, last[0]) : null;
+  const separator = indent !== null && indent.trim() === '' ? `\n${indent}` : ' ';
+
+  return source.slice(0, at) + separator + attribute + source.slice(at);
+};
+
+// NOTE Writes a node transform ({ position, rotation } in meters and degrees) to the element of the node.
+// NOTE Values that do not change keep their text. The source stays the same if the node has another type.
+export const setTransform = (source, index, type, transform) =>
+  Object.entries(transform).reduce((text, [name, values]) => {
+    const element = flatten(parseMarkup(text))[index];
+
+    if (elements[element?.tag]?.type !== type) {
+      return text;
+    }
+
+    const digits = transformDigits[name];
+    const value = formatVector(values, digits);
+    const current = element.props[name] ?? [0, 0, 0];
+
+    return isVector(current) && formatVector(current, digits) === value
+      ? text
+      : setAttribute(text, element, name, value);
+  }, source);
