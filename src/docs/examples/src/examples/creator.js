@@ -1,12 +1,21 @@
 import * as Three from 'three';
-import { renderer } from '../main';
+import { camera, renderer } from '../main';
 import { getController, setGuiFields, setDemoCleanup } from '../utils/gui';
 import { setLoading } from '../utils/loading';
 import { createSunHemiLights } from '../utils/lights';
 import { groundLevel } from '../utils/resources';
-import { compose, listTags, nodeAt, setTransform } from '../creator/composition';
+import {
+  addFileElement,
+  compose,
+  listTags,
+  nodeAt,
+  setTransform,
+  simulationGraphOf,
+} from '../creator/composition';
+import { createFileDrop } from '../creator/drop';
 import { createEditor } from '../creator/editor';
 import { exportSimulation } from '../creator/export';
+import { addDroppedFiles, createFileNodes, fileTagOf } from '../creator/files';
 import { createNodeGizmos } from '../creator/gizmos';
 import { scenes } from '../creator/scenes';
 import {
@@ -22,7 +31,10 @@ const displaySize = 100.0;
 const applyDelay = 500;
 
 // NOTE Shows below the text when the composition has no error
-const hint = `Elements: ${listTags()}. Props are EmberGen node params. Click a node in the scene or in the text to transform it.`;
+const hint = `Elements: ${listTags()}. Props are EmberGen node params. Click a node in the scene or in the text to transform it. Drop GLTF, FBX or WVDB files onto the window to add them.`;
+
+// NOTE Distance between files of one drop, as a fraction of the longest domain side
+const dropSpacing = 0.25;
 
 const exportName = 'Export WVDB';
 
@@ -86,8 +98,12 @@ export const exampleCreator = ({ scene }) => {
   // NOTE Graph document of the simulation, as JSON. The same graph does not build the simulation again.
   let simulationKey = null;
   let simulationStructure = null;
-  // NOTE Graph of the simulation that shows, with the newest node transforms
+  // NOTE Graph of the simulation that shows, with the newest node transforms. It has no file nodes.
   let simulationGraph = null;
+  // NOTE structureOf the graph of the gizmos, with file nodes
+  let gizmoStructure = null;
+  // NOTE Error of the composition text, or null
+  let textError = null;
   // NOTE Stops a running export. null when no export runs.
   let exportAbort = null;
   let applyTimer = null;
@@ -116,51 +132,40 @@ export const exampleCreator = ({ scene }) => {
     showValue('preview', `${outputDimensions.join(' × ')} of ${voxelCount.join(' × ')}`);
   };
 
-  // NOTE A composition with an error keeps the last simulation. The error shows below the text.
-  const apply = () => {
-    if (!ready) {
-      return;
+  // NOTE Longest side of the simulation domain in meters
+  const domainSize = () => {
+    const size = simulation.bbox.getSize(new Three.Vector3());
+    return Math.max(size.x, size.y, size.z);
+  };
+
+  // NOTE File errors show below the text when the composition has no error
+  const showMessage = () => {
+    const errors = fileNodes.errors();
+
+    if (textError) {
+      editor.setMessage(textError, true);
+    } else {
+      editor.setMessage(errors.length > 0 ? errors.join('\n') : hint, errors.length > 0);
     }
+  };
 
-    let graph = null;
-    let next = null;
-
-    try {
-      graph = compose(composition);
-    } catch (error) {
-      editor.setMessage(error.message, true);
-      return;
-    }
-
+  // NOTE Throws on an error. Returns true if the simulation is new.
+  const applySimulation = (graph) => {
     const key = JSON.stringify(graph);
 
     if (key === simulationKey) {
-      editor.setMessage(hint);
-      return;
+      return false;
     }
 
     // NOTE Only positions or rotations changed: the simulation goes on with the nodes at their new place
     if (simulation && structureOf(graph) === simulationStructure) {
-      try {
-        simulation.setTransforms(graph);
-      } catch (error) {
-        editor.setMessage(error.message, true);
-        return;
-      }
-
+      simulation.setTransforms(graph);
       simulationKey = key;
       simulationGraph = graph;
-      nodeGizmos.update(graph);
-      editor.setMessage(hint);
-      return;
+      return false;
     }
 
-    try {
-      next = new SimulationVolume(graph);
-    } catch (error) {
-      editor.setMessage(error.message, true);
-      return;
-    }
+    const next = new SimulationVolume(graph);
 
     if (simulation) {
       scene.remove(simulation.object);
@@ -174,14 +179,49 @@ export const exampleCreator = ({ scene }) => {
     simulation.setPlaybackSpeed(playbackSpeed);
     placeVolume(simulation);
     scene.add(simulation.object);
-
-    const size = simulation.bbox.getSize(new Three.Vector3());
     placeVolume({ object: nodeGizmos.group, bbox: simulation.bbox });
-    nodeGizmos.build(graph, Math.max(size.x, size.y, size.z));
+    placeVolume({ object: fileNodes.group, bbox: simulation.bbox });
 
     getController('frame')?.max(simulation.state.frameCount);
     showPreviewGrid();
-    editor.setMessage(hint);
+
+    return true;
+  };
+
+  // NOTE A composition with an error keeps the last simulation and files. The error shows below the text.
+  // NOTE File nodes do not change the simulation. Returns the graph, or null on an error.
+  const apply = () => {
+    if (!ready) {
+      return null;
+    }
+
+    let graph = null;
+    let isNew = false;
+
+    try {
+      graph = compose(composition);
+      isNew = applySimulation(simulationGraphOf(graph));
+    } catch (error) {
+      textError = error.message;
+      showMessage();
+      return null;
+    }
+
+    textError = null;
+    fileNodes.update(graph);
+
+    const structure = structureOf(graph);
+
+    if (isNew || structure !== gizmoStructure) {
+      gizmoStructure = structure;
+      nodeGizmos.build(graph, domainSize(), fileNodes.bounds());
+    } else {
+      nodeGizmos.update(graph);
+    }
+
+    showMessage();
+
+    return graph;
   };
 
   const scheduleApply = () => {
@@ -220,6 +260,85 @@ export const exampleCreator = ({ scene }) => {
       clearTimeout(applyTimer);
       apply();
     },
+  });
+
+  // NOTE A loaded file shows its content box. A file that fails shows its error.
+  const fileNodes = createFileNodes({
+    scene,
+    onChange: () => {
+      nodeGizmos.setBounds(fileNodes.bounds());
+      showMessage();
+    },
+  });
+
+  // NOTE Where the pointer drops: on the floor of the domain, inside the domain, in simulation space
+  const dropPoint = (event) => {
+    const { bbox } = simulation;
+    const rect = renderer.domElement.getBoundingClientRect();
+    const raycaster = new Three.Raycaster();
+    const center = bbox.getCenter(new Three.Vector3()).setY(bbox.min.y);
+
+    raycaster.setFromCamera(
+      new Three.Vector2(
+        ((event.clientX - rect.left) / rect.width) * 2 - 1,
+        -((event.clientY - rect.top) / rect.height) * 2 + 1,
+      ),
+      camera,
+    );
+    fileNodes.group.updateMatrixWorld();
+
+    const ray = raycaster.ray.clone().applyMatrix4(fileNodes.group.matrixWorld.clone().invert());
+    const floor = new Three.Plane(new Three.Vector3(0, 1, 0), -bbox.min.y);
+    const hit = ray.intersectPlane(floor, new Three.Vector3());
+
+    return hit ? hit.clamp(bbox.min, bbox.max) : center;
+  };
+
+  // NOTE Each GLTF, FBX and WVDB file is a new node at the drop point. Other files are resources of a GLTF or FBX.
+  // NOTE The files of one drop stand in a row along the X axis.
+  const dropFiles = (files, event) => {
+    addDroppedFiles(files);
+
+    if (!ready || !simulation) {
+      return;
+    }
+
+    const nodeFiles = files.filter(({ name }) => fileTagOf(name));
+
+    if (nodeFiles.length === 0) {
+      apply();
+      return;
+    }
+
+    const point = dropPoint(event);
+    const spacing = dropSpacing * domainSize();
+    let text = composition;
+
+    try {
+      nodeFiles.forEach(({ name }, index) => {
+        const offset = (index - (nodeFiles.length - 1) / 2) * spacing;
+        text = addFileElement(text, fileTagOf(name), name, [point.x + offset, point.y, point.z]);
+      });
+    } catch (error) {
+      editor.setMessage(`Fix the composition, then drop the files again. ${error.message}`, true);
+      return;
+    }
+
+    composition = text;
+    editor.setValue(text);
+    clearTimeout(applyTimer);
+
+    // NOTE The last new node shows its move and rotate handles
+    const graph = apply();
+
+    if (graph) {
+      nodeGizmos.select(graph.nodes.length - 1);
+    }
+  };
+
+  const fileDrop = createFileDrop({
+    text: 'Drop GLTF, FBX or WVDB files',
+    onDrop: dropFiles,
   });
 
   // NOTE The GUI follows the playback
@@ -392,6 +511,8 @@ export const exampleCreator = ({ scene }) => {
     simulation?.dispose();
     simulation = null;
     nodeGizmos.dispose();
+    fileDrop.dispose();
+    fileNodes.dispose();
     editor.dispose();
   });
 
