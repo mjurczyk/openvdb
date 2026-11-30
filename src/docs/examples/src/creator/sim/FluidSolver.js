@@ -83,6 +83,8 @@ export class FluidSolver {
   createPackNodes;
   // NOTE Collider mask and coarse collider masks
   solidNodes;
+  // NOTE Collision uniform of each collider: 1 blocks the flow, 0 does not
+  colliderCollision;
   // NOTE Collider masks, then the start state
   resetNodes;
   // NOTE Storage buffers. Their GPU memory is freed only by an explicit dispose.
@@ -864,10 +866,17 @@ export class FluidSolver {
       return detail > 0 ? [computeOccupancy, pack] : [pack];
     };
 
+    // NOTE setCollision changes the collision of a collider without new shaders
+    const collision = config.colliders.map((collider) =>
+      uniform(collider.collides ? 1 : 0, 'float'),
+    );
+    this.colliderCollision = collision;
     const computeSolid = Fn(() => {
       const world = worldOf(vec3(cellOf(instanceIndex)));
       const mask = config.colliders
-        .flatMap((collider) => collider.shapes.map((shape) => shapeMask(shape, world)))
+        .flatMap((collider, index) =>
+          collider.shapes.map((shape) => shapeMask(shape, world).mul(collision[index])),
+        )
         .reduce((a, b) => max(a, b), float(0));
       solid.element(instanceIndex).assign(select(mask.greaterThan(0.5), float(1), float(0)));
     })().compute(count);
@@ -954,6 +963,13 @@ export class FluidSolver {
 
   // NOTE Call after the collider shapes move
   updateColliders() {
+    this.needsSolid = true;
+  }
+
+  // NOTE Turns the collision of a collider on or off. The simulation goes on.
+  setCollision(index, collides) {
+    this.colliderCollision[index].value = collides ? 1 : 0;
+    this.config.colliders[index].collides = collides;
     this.needsSolid = true;
   }
 

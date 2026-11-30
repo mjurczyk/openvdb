@@ -6,9 +6,12 @@ import { createSunHemiLights } from '../utils/lights';
 import { groundLevel } from '../utils/resources';
 import {
   addFileElement,
+  colliderElement,
   compose,
   listTags,
   nodeAt,
+  setColliderElement,
+  setCollision,
   setTransform,
   simulationGraphOf,
 } from '../creator/composition';
@@ -16,7 +19,7 @@ import { createFileDrop } from '../creator/drop';
 import { createEditor } from '../creator/editor';
 import { exportSimulation } from '../creator/export';
 import { addDroppedFiles, createFileNodes, fileTagOf } from '../creator/files';
-import { createNodeGizmos } from '../creator/gizmos';
+import { colliderIndexOf, createNodeGizmos } from '../creator/gizmos';
 import { scenes } from '../creator/scenes';
 import {
   SimulationVolume,
@@ -31,12 +34,31 @@ const displaySize = 100.0;
 const applyDelay = 500;
 
 // NOTE Shows below the text when the composition has no error
-const hint = `Elements: ${listTags()}. Props are EmberGen node params. Click a node in the scene or in the text to transform it. Drop GLTF, FBX or WVDB files onto the window to add them.`;
+const hint = `Elements: ${listTags()}. Props are EmberGen node params. Click a node in the scene or in the text to transform it. Drop GLTF, FBX or WVDB files onto the window to add them. Generate Colliders makes boxes for the selected model, or for all models. Collision turns the selected collider on or off.`;
 
 // NOTE Distance between files of one drop, as a fraction of the longest domain side
 const dropSpacing = 0.25;
 
 const exportName = 'Export WVDB';
+
+// NOTE Default id of a <Model> element (composition.js)
+const defaultModelId = /^<Model> on line \d+/;
+
+// NOTE Collider id of a model node. Models without an id use the file name, and a number from the second model of a file.
+const colliderIdOf = (graph, index) => {
+  const node = graph.nodes[index];
+
+  if (!defaultModelId.test(node.id)) {
+    return `${node.id} collider`;
+  }
+
+  const { file } = node.params;
+  const count = graph.nodes
+    .slice(0, index + 1)
+    .filter((each) => each.params.file === file && defaultModelId.test(each.id)).length;
+
+  return count > 1 ? `${file} collider ${count}` : `${file} collider`;
+};
 
 // NOTE The composition stays when the user opens another demo and comes back
 let activeScene = Object.keys(scenes)[0];
@@ -50,17 +72,17 @@ const formatTime = (seconds) => {
   return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`;
 };
 
-// NOTE The graph without node ids, positions and rotations. The same structure moves the simulation nodes.
+// NOTE The graph without node ids, positions, rotations and collider collision. The same structure moves the simulation nodes.
 // NOTE The simulation is not built again.
 const structureOf = (graph) => {
   const indices = new Map(graph.nodes.map((node, index) => [node.id, index]));
 
   return JSON.stringify({
     timeline: graph.timeline,
-    nodes: graph.nodes.map(({ type, params: { position, rotation, ...params } }) => ({
-      type,
-      params,
-    })),
+    nodes: graph.nodes.map(({ type, params: { position, rotation, ...params } }) => {
+      if (type === 'Collider') delete params.ignoreCollisions;
+      return { type, params };
+    }),
     connections: graph.connections.map(({ from, to, pin }) => [
       indices.get(from),
       indices.get(to),
@@ -104,6 +126,10 @@ export const exampleCreator = ({ scene }) => {
   let gizmoStructure = null;
   // NOTE Error of the composition text, or null
   let textError = null;
+  // NOTE Graph of the last composition without an error, with file nodes
+  let currentGraph = null;
+  // NOTE Graph node index of the selected gizmo, or null
+  let selectedNode = null;
   // NOTE Stops a running export. null when no export runs.
   let exportAbort = null;
   let applyTimer = null;
@@ -208,6 +234,7 @@ export const exampleCreator = ({ scene }) => {
     }
 
     textError = null;
+    currentGraph = graph;
     fileNodes.update(graph);
 
     const structure = structureOf(graph);
@@ -219,6 +246,7 @@ export const exampleCreator = ({ scene }) => {
       nodeGizmos.update(graph);
     }
 
+    showCollision();
     showMessage();
 
     return graph;
@@ -239,8 +267,112 @@ export const exampleCreator = ({ scene }) => {
     onCaret: (offset) => nodeGizmos.select(nodeAt(composition, offset)),
   });
 
+  // NOTE The Collision field shows the collider of the selected node. Without a collider the field is disabled.
+  const showCollision = () => {
+    const index = colliderIndexOf(currentGraph, selectedNode);
+    const controller = getController('collision');
+
+    controller?.enable(index !== null);
+    showValue('collision', index === null || !currentGraph.nodes[index].params.ignoreCollisions);
+  };
+
+  // NOTE The simulation goes on. The flow goes through a collider without collision.
+  const changeCollision = (collides) => {
+    const index = colliderIndexOf(currentGraph, selectedNode);
+
+    if (index === null) {
+      return;
+    }
+
+    let text = null;
+
+    try {
+      text = setCollision(composition, index, collides);
+    } catch {
+      // NOTE The text has a markup error. The text and the simulation stay.
+      return;
+    }
+
+    if (text === composition) {
+      return;
+    }
+
+    composition = text;
+    editor.setValue(text);
+    clearTimeout(applyTimer);
+    apply();
+  };
+
+  // NOTE Boxes that fill each loaded model: the selected model, else all models. A new collider replaces the old one.
+  const generateColliders = () => {
+    clearTimeout(applyTimer);
+
+    const graph = apply();
+
+    if (!graph) {
+      return;
+    }
+
+    const models = graph.nodes
+      .map((node, index) => ({ node, index }))
+      .filter(({ node }) => node.type === 'File: Model');
+    const selectedModels = models.filter(({ index }) => index === selectedNode);
+    const colliders = (selectedModels.length > 0 ? selectedModels : models)
+      .map(({ node, index }) => ({
+        node,
+        id: colliderIdOf(graph, index),
+        boxes: fileNodes.colliderBoxes(index),
+      }))
+      .filter(({ boxes }) => boxes?.length > 0);
+
+    if (colliders.length === 0) {
+      editor.setMessage(
+        models.length === 0
+          ? 'Drop a GLTF or FBX file, then generate its colliders.'
+          : 'Wait for the models to load, then generate the colliders.',
+        true,
+      );
+      return;
+    }
+
+    let text = composition;
+
+    try {
+      colliders.forEach(({ node, id, boxes }) => {
+        const { position = [0, 0, 0], rotation = [0, 0, 0] } = node.params;
+        // NOTE A new collider keeps the collision of the old one
+        const old = graph.nodes.find((each) => each.type === 'Collider' && each.id === id);
+        const collides = !old?.params.ignoreCollisions;
+        const element = colliderElement(id, position, rotation, boxes, collides);
+
+        text = setColliderElement(text, id, element);
+      });
+    } catch (error) {
+      editor.setMessage(
+        `Fix the composition, then generate the colliders again. ${error.message}`,
+        true,
+      );
+      return;
+    }
+
+    composition = text;
+    editor.setValue(text);
+
+    // NOTE The last new collider shows its handles and its collision
+    const next = apply();
+    const index = next?.nodes.findIndex(({ id }) => id === colliders.at(-1).id) ?? -1;
+
+    if (index !== -1) {
+      nodeGizmos.select(index);
+    }
+  };
+
   // NOTE A gizmo drag writes the node position and rotation to the text, and the simulation follows at once
   const nodeGizmos = createNodeGizmos({
+    onSelect: (index) => {
+      selectedNode = index;
+      showCollision();
+    },
     onTransform: (index, type, transform) => {
       let text = null;
 
@@ -482,6 +614,23 @@ export const exampleCreator = ({ scene }) => {
       ],
     },
     {
+      folder: 'Colliders',
+      children: [
+        {
+          id: 'generateColliders',
+          name: 'Generate Colliders',
+          onClick: generateColliders,
+        },
+        {
+          // NOTE Collision of the selected collider, or of the collider of the selected shape
+          id: 'collision',
+          name: 'Collision',
+          defaultValue: true,
+          onChange: changeCollision,
+        },
+      ],
+    },
+    {
       folder: 'Export',
       children: [
         {
@@ -501,6 +650,7 @@ export const exampleCreator = ({ scene }) => {
   getController('frame')?.step(1);
   getController('time')?.disable();
   getController('preview')?.disable();
+  getController('collision')?.disable();
 
   setDemoCleanup(() => {
     active = false;

@@ -7,6 +7,7 @@ import { clone as cloneModel } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import dracoWasmUrl from 'three/examples/jsm/libs/draco/gltf/draco_decoder.wasm?url';
 import dracoWrapper from 'three/examples/jsm/libs/draco/gltf/draco_wasm_wrapper.js?raw';
 import { WVDBAnimationLoader } from 'three-openvdb';
+import { fitColliderBoxes, modelTriangles } from './autoCollider';
 import { isFileNode } from './composition';
 import { FLAME_PROPS } from './sim/SimulationVolume';
 
@@ -43,7 +44,7 @@ export const createFileNodes = ({ scene, onChange }) => {
   const urls = new Map();
   // NOTE Promise of { object, box } for each model file
   const models = new Map();
-  // NOTE { type, name, source, id, index, root, content, box, error, disposed, dispose } of each file node
+  // NOTE { type, name, source, id, index, root, content, box, colliderBoxes, error, disposed, dispose } of each file node
   let entries = [];
   let dracoLoader = null;
   let dracoWrapperUrl = null;
@@ -179,6 +180,8 @@ export const createFileNodes = ({ scene, onChange }) => {
       root,
       content,
       box: null,
+      // NOTE Collider boxes of a model in content space, made on the first request
+      colliderBoxes: null,
       error: source ? null : `drop "${name}" onto the window`,
       disposed: false,
       dispose: () => {},
@@ -242,6 +245,25 @@ export const createFileNodes = ({ scene, onChange }) => {
       });
 
       return bounds;
+    },
+
+    // NOTE Approximate collider boxes { center, size } of a model node in node space, by graph node index.
+    // NOTE null while the file loads, if it failed, or for a volume node.
+    colliderBoxes: (index) => {
+      const entry = entries.find((each) => each.index === index);
+
+      if (entry?.type !== 'File: Model' || !entry.box) {
+        return null;
+      }
+
+      entry.colliderBoxes ??= fitColliderBoxes(modelTriangles(entry.content));
+
+      const scale = entry.content.scale.x;
+
+      return entry.colliderBoxes.map(({ center, size }) => ({
+        center: center.clone().multiplyScalar(scale),
+        size: size.clone().multiplyScalar(scale),
+      }));
     },
 
     errors: () =>

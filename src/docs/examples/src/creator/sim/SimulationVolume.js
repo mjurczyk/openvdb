@@ -73,9 +73,11 @@ export class SimulationVolume {
     });
 
     // NOTE Collider shapes as meshes, in the same space as the grid. The volume stops at their depth.
-    config.colliders.forEach((collider) =>
-      collider.shapes.forEach((shape) => this.object.add(this.createColliderMesh(shape))),
-    );
+    config.colliders
+      .filter((collider) => collider.show)
+      .forEach((collider) =>
+        collider.shapes.forEach((shape) => this.object.add(this.createColliderMesh(shape))),
+      );
 
     this.state = {
       frame: 0,
@@ -110,7 +112,7 @@ export class SimulationVolume {
     this.state.seekTarget = target === this.solver.frame ? null : target;
   }
 
-  // NOTE A graph with the same nodes and new positions or rotations. The solver uniforms change, the simulation goes on.
+  // NOTE The same nodes with new transforms or collider collision. The solver uniforms change, the simulation goes on.
   setTransforms(graph) {
     const next = resolveGraph(graph);
     const { config } = this.solver;
@@ -122,9 +124,12 @@ export class SimulationVolume {
       copyAll(emitter.forces, next.emitters[index].forces);
     });
     copyAll(config.forces, next.forces);
-    config.colliders.forEach((collider, index) =>
-      copyAll(collider.shapes, next.colliders[index].shapes),
-    );
+    config.colliders.forEach((collider, index) => {
+      copyAll(collider.shapes, next.colliders[index].shapes);
+      if (collider.collides !== next.colliders[index].collides) {
+        this.solver.setCollision(index, next.colliders[index].collides);
+      }
+    });
 
     this.colliderMeshes.forEach(({ mesh, shape }) =>
       colliderMatrix(shape).decompose(mesh.position, mesh.quaternion, mesh.scale),

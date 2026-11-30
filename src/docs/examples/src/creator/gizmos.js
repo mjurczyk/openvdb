@@ -49,6 +49,10 @@ const axisSize = 0.08;
 const starSize = 0.045;
 const forceLineSize = 0.5;
 const ringSegments = 64;
+// NOTE A collider that ignores collisions and its shapes: dashed lines, faded solid glyphs.
+// NOTE Dash and gap are fractions of the longest domain side.
+const dashSize = 0.01;
+const offOpacity = 0.4;
 // NOTE A pointer that moves more pixels than this between down and up is a camera drag, not a click
 const clickDistance = 4;
 
@@ -224,13 +228,31 @@ const placeNode = (object, node) => {
   object.rotation.set(...rotation.map((degrees) => Three.MathUtils.degToRad(degrees)), 'XYZ');
 };
 
-export const createNodeGizmos = ({ onTransform }) => {
+// NOTE The collider node of a node: the node itself, or the collider of a shape. null for other nodes.
+export const colliderIndexOf = (graph, index) => {
+  const node = graph?.nodes[index];
+
+  if (node?.type === 'Collider') {
+    return index;
+  }
+
+  const connection = graph?.connections.find(
+    ({ from, pin }) => pin === 'shapes' && from === node?.id,
+  );
+  const parent = graph?.nodes.findIndex(({ id }) => id === connection?.to) ?? -1;
+
+  return graph?.nodes[parent]?.type === 'Collider' ? parent : null;
+};
+
+// NOTE onSelect gets the index of the selected node, or null
+export const createNodeGizmos = ({ onTransform, onSelect = () => {} }) => {
   const group = new Three.Group();
   const raycaster = new Three.Raycaster();
   const pointer = new Three.Vector2();
   const pickMaterial = new Three.MeshBasicMaterial({ visible: false });
   let graph = null;
-  // NOTE { object, type, color, materials, geometries, textures, pickables, outline } of each graph node
+  // NOTE { object, type, color, materials, geometries, textures, pickables, outline, lines, fill, dashed }
+  // NOTE of each graph node
   let nodes = [];
   let selected = null;
   let pointerDown = null;
@@ -261,6 +283,11 @@ export const createNodeGizmos = ({ onTransform }) => {
       pickables: [],
       // NOTE File nodes: { objects, geometries, box } of the content box
       outline: null,
+      // NOTE Line segments of the glyph. They use the dashed material when the collider ignores collisions.
+      lines: [],
+      // NOTE Collider glyphs: material of the solid glyphs, and of the dashed lines
+      fill: null,
+      dashed: null,
     };
 
     if (!role) {
@@ -271,6 +298,17 @@ export const createNodeGizmos = ({ onTransform }) => {
     const lineMaterial = new Three.LineBasicMaterial({ ...material, color: entry.color });
     const meshMaterial = new Three.MeshBasicMaterial({ ...material, color: entry.color });
     entry.materials.push(lineMaterial, meshMaterial);
+
+    if (role === 'collider') {
+      entry.fill = meshMaterial;
+      entry.dashed = new Three.LineDashedMaterial({
+        ...material,
+        color: entry.color,
+        dashSize: dashSize * size,
+        gapSize: dashSize * size,
+      });
+      entry.materials.push(entry.dashed);
+    }
 
     const glyph = glyphs[node.type];
     const radius = (glyph.size + fileGlyphStep * (node.fileIndex ?? 0)) * size;
@@ -288,7 +326,10 @@ export const createNodeGizmos = ({ onTransform }) => {
 
     const addLines = (points) => {
       const geometry = new Three.BufferGeometry().setFromPoints(points);
-      add(new Three.LineSegments(geometry, lineMaterial), geometry, false);
+      const lines = new Three.LineSegments(geometry, lineMaterial);
+      add(lines, geometry, false);
+      // NOTE The dashed material reads the line distances
+      entry.lines.push(lines.computeLineDistances());
     };
 
     const addMesh = (geometry, isVisible = true) => {
@@ -493,6 +534,20 @@ export const createNodeGizmos = ({ onTransform }) => {
     });
   };
 
+  // NOTE A collider with ignoreCollisions, and its shapes, show that they do not block the flow
+  const updateCollision = () =>
+    nodes.forEach((entry, index) => {
+      if (!entry.dashed) return;
+
+      const collider = graph.nodes[colliderIndexOf(graph, index)];
+      const isOff = collider?.params.ignoreCollisions === true;
+
+      entry.lines.forEach((lines) => {
+        lines.material = isOff ? entry.dashed : entry.materials[0];
+      });
+      entry.fill.opacity = isOff ? offOpacity : 1;
+    });
+
   const select = (index) => {
     selected = index !== null && transformTypes.includes(nodes[index]?.type) ? index : null;
 
@@ -501,6 +556,8 @@ export const createNodeGizmos = ({ onTransform }) => {
         material.color.set(nodeIndex === selected ? colors.selected : color),
       ),
     );
+
+    onSelect(selected);
 
     gizmos.forEach((gizmo) => {
       const { object, type } = nodes[selected] ?? {};
@@ -581,12 +638,13 @@ export const createNodeGizmos = ({ onTransform }) => {
       });
 
       setBounds(bounds);
+      updateCollision();
       select(keep ? selected : null);
     },
 
     setBounds,
 
-    // NOTE The same nodes with new transforms. The dragged gizmo stays under the pointer.
+    // NOTE The same nodes with new transforms or collider collision. The dragged gizmo stays under the pointer.
     update: (nextGraph) => {
       graph = nextGraph;
       nodes.forEach(({ object }, index) => {
@@ -594,6 +652,7 @@ export const createNodeGizmos = ({ onTransform }) => {
           placeNode(object, graph.nodes[index]);
         }
       });
+      updateCollision();
     },
 
     dispose: () => {
