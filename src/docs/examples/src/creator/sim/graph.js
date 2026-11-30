@@ -215,13 +215,11 @@ const nodeProps = {
     ],
   },
   Collider: {
-    supported: ['position', 'rotation'],
+    supported: ['position', 'rotation', 'ignoreCollisions', 'showCollider'],
     unsupported: [
       'colliderActivity',
-      'ignoreCollisions',
       'mode',
       'velocityTransfer',
-      'showCollider',
       'shadowCaster',
       'colliderColor',
       'emitLight',
@@ -1017,7 +1015,14 @@ export const resolveGraph = (document) => {
       const root = nodeMatrix(collider);
       const shapes = inputs(collider.id, 'shapes').map((shape) => resolveShapeNode(shape, root));
       if (shapes.length === 0) throw new Error(`Collider "${collider.id}": connect a shape`);
-      return { shapes };
+      const { ignoreCollisions = false, showCollider = true } = collider.params;
+      if (typeof ignoreCollisions !== 'boolean' || typeof showCollider !== 'boolean') {
+        throw new Error(
+          `Collider "${collider.id}": ignoreCollisions and showCollider must be true or false`,
+        );
+      }
+      // NOTE collides: the shapes block the flow. show: the shapes show as meshes.
+      return { shapes, collides: !ignoreCollisions, show: showCollider };
     }),
     atmosphere,
     playback: {

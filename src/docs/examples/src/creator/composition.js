@@ -208,39 +208,102 @@ export const setTransform = (source, index, type, transform) =>
       : setAttribute(text, element, name, value);
   }, source);
 
-// NOTE Adds a file element as the last child of <Simulation>, for example <Model file="tree.glb" position={[0, 0, 0]} />.
-// NOTE Throws if the text has a markup error. The new element is the last graph node.
-export const addFileElement = (source, tag, file, position) => {
+// NOTE Text value of a prop, with escaped backslashes and quotes
+const quote = (text) => `"${text.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+
+const parseSimulation = (source) => {
   const root = parseMarkup(source);
 
   if (root.tag !== 'Simulation') {
     fail(root, `the root element must be <Simulation>, not <${root.tag}>`);
   }
 
-  const name = file.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const element = `<${tag} file="${name}" position={${formatVector(position, transformDigits.position)}} />`;
-  const lineStart = (at) => source.lastIndexOf('\n', at - 1) + 1;
-  const indentAt = (at) => source.slice(lineStart(at), at);
+  return root;
+};
+
+const lineStartOf = (source, at) => source.lastIndexOf('\n', at - 1) + 1;
+const indentOf = (source, at) => source.slice(lineStartOf(source, at), at);
+// NOTE Lines after the first line of an element get the indent of the first line
+const indentLines = (element, indent) => element.split('\n').join(`\n${indent}`);
+
+// NOTE Adds element text as the last child of <Simulation>. Throws if the text has a markup error.
+const addChildElement = (source, element) => {
+  const root = parseSimulation(source);
 
   // NOTE <Simulation ... /> gets children and a closing tag
   if (root.children.length === 0 && source.slice(root.end - 2, root.end) === '/>') {
-    const indent = indentAt(root.start);
+    const indent = indentOf(source, root.start);
 
-    return `${source.slice(0, root.end - 2).trimEnd()}>\n${indent}  ${element}\n${indent}</Simulation>${source.slice(root.end)}`;
+    return `${source.slice(0, root.end - 2).trimEnd()}>\n${indent}  ${indentLines(element, `${indent}  `)}\n${indent}</Simulation>${source.slice(root.end)}`;
   }
 
   const close = source.lastIndexOf('</', root.end);
   const first = root.children[0];
-  const indent = first ? indentAt(first.start) : `${indentAt(root.start)}  `;
+  const indent = first ? indentOf(source, first.start) : `${indentOf(source, root.start)}  `;
   const childIndent = indent.trim() === '' ? indent : '  ';
+  const lines = indentLines(element, childIndent);
 
   // NOTE The closing tag on its own line: the element goes on a new line before it, after an empty line
-  if (indentAt(close).trim() === '') {
-    const at = lineStart(close);
+  if (indentOf(source, close).trim() === '') {
+    const at = lineStartOf(source, close);
     const gap = first ? '\n' : '';
 
-    return `${source.slice(0, at)}${gap}${childIndent}${element}\n${source.slice(at)}`;
+    return `${source.slice(0, at)}${gap}${childIndent}${lines}\n${source.slice(at)}`;
   }
 
-  return `${source.slice(0, close)}\n${childIndent}${element}\n${source.slice(close)}`;
+  return `${source.slice(0, close)}\n${childIndent}${lines}\n${source.slice(close)}`;
+};
+
+// NOTE Adds a file element as the last child of <Simulation>, for example <Model file="tree.glb" position={[0, 0, 0]} />.
+// NOTE Throws if the text has a markup error. The new element is the last graph node.
+export const addFileElement = (source, tag, file, position) =>
+  addChildElement(
+    source,
+    `<${tag} file=${quote(file)} position={${formatVector(position, transformDigits.position)}} />`,
+  );
+
+// NOTE Text of a collider of boxes. boxes: { center, size } in collider space, in meters.
+// NOTE The model shows, so the collider shapes show only as gizmos.
+export const colliderElement = (id, position, rotation, boxes, collides = true) => {
+  const meters = (values) => `{${formatVector(values, transformDigits.position)}}`;
+  const hasRotation = rotation.some((degrees) => degrees !== 0);
+  const props = [
+    `id=${quote(id)}`,
+    `position=${meters(position)}`,
+    ...(hasRotation ? [`rotation={${formatVector(rotation, transformDigits.rotation)}}`] : []),
+    'showCollider={false}',
+    ...(collides ? [] : ['ignoreCollisions={true}']),
+  ];
+  const shapes = boxes.map(
+    ({ center, size }) =>
+      `  <Box size=${meters(size.toArray())} position=${meters(center.toArray())} />`,
+  );
+
+  return [`<Collider ${props.join(' ')}>`, ...shapes, '</Collider>'].join('\n');
+};
+
+// NOTE The <Collider> child of <Simulation> with this id gets the new text. No such collider: the text is added.
+// NOTE Throws if the text has a markup error.
+export const setColliderElement = (source, id, element) => {
+  const old = parseSimulation(source).children.find(
+    (child) => child.tag === 'Collider' && child.props.id === id,
+  );
+
+  if (!old) {
+    return addChildElement(source, element);
+  }
+
+  const indent = indentOf(source, old.start);
+  const lines = indentLines(element, indent.trim() === '' ? indent : '  ');
+
+  return source.slice(0, old.start) + lines + source.slice(old.end);
+};
+
+// NOTE Writes ignoreCollisions of the collider of a graph node index. The source stays the same for other nodes.
+export const setCollision = (source, index, collides) => {
+  const element = flatten(parseMarkup(source))[index];
+
+  return element?.tag === 'Collider'
+    ? setAttribute(source, element, 'ignoreCollisions', String(!collides))
+    : source;
 };
