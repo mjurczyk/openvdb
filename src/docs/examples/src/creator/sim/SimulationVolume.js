@@ -19,12 +19,16 @@ const PREVIEW_SIZE = 64;
 const SMOKE_EXTINCTION = 1000;
 // NOTE Flames grid value 0 to 1 as temperature, with the emission values of the Rendering Frame explosion
 const FLAME_PROPS = { temperatureRange: [600, 7000], emissiveIntensity: 25 };
+// NOTE Values of a resolved shape or force that come from the node transforms
+const PLACEMENT_KEYS = ['position', 'inverseRotation', 'rotation', 'axis'];
 
 // NOTE Runs a graph document on the GPU and shows a low resolution output grid as a FrameVolume.
 // NOTE With combustion, the flames grid is the emission.
 export class SimulationVolume {
   colliderMaterial = new MeshStandardMaterial({ color: 0x8a8f99, roughness: 0.8 });
   colliderGeometries = [];
+  // NOTE { mesh, shape } of each collider shape. The mesh follows the shape when it moves.
+  colliderMeshes = [];
   accumulator = 0;
   reading = false;
   // NOTE The grid changed after the last readback started
@@ -104,6 +108,28 @@ export class SimulationVolume {
   seek(frame) {
     const target = Math.round(Math.min(Math.max(frame, 0), this.state.frameCount));
     this.state.seekTarget = target === this.solver.frame ? null : target;
+  }
+
+  // NOTE A graph with the same nodes and new positions or rotations. The solver uniforms change, the simulation goes on.
+  setTransforms(graph) {
+    const next = resolveGraph(graph);
+    const { config } = this.solver;
+    const copyPlacement = (to, from) => PLACEMENT_KEYS.forEach((key) => to[key]?.copy(from[key]));
+    const copyAll = (to, from) => to.forEach((item, index) => copyPlacement(item, from[index]));
+
+    config.emitters.forEach((emitter, index) => {
+      copyAll(emitter.shapes, next.emitters[index].shapes);
+      copyAll(emitter.forces, next.emitters[index].forces);
+    });
+    copyAll(config.forces, next.forces);
+    config.colliders.forEach((collider, index) =>
+      copyAll(collider.shapes, next.colliders[index].shapes),
+    );
+
+    this.colliderMeshes.forEach(({ mesh, shape }) =>
+      colliderMatrix(shape).decompose(mesh.position, mesh.quaternion, mesh.scale),
+    );
+    if (config.colliders.length > 0) this.solver.updateColliders();
   }
 
   setPlaybackSpeed(speed) {
@@ -188,7 +214,8 @@ export class SimulationVolume {
     const geometry = createColliderGeometry(shape);
     this.colliderGeometries.push(geometry);
     const mesh = new Mesh(geometry, this.colliderMaterial);
-    mesh.applyMatrix4(colliderMatrix(shape));
+    colliderMatrix(shape).decompose(mesh.position, mesh.quaternion, mesh.scale);
+    this.colliderMeshes.push({ mesh, shape });
     return mesh;
   }
 

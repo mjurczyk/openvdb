@@ -4,7 +4,9 @@
 const isNameStart = (char) => /[A-Za-z_$]/.test(char);
 const isNameChar = (char) => /[A-Za-z0-9_$.-]/.test(char);
 
-// NOTE Returns the root element: { tag, props, children, line }
+// NOTE Returns the root element: { tag, props, children, line, start, end, propRanges, propsEnd }.
+// NOTE start and end are source offsets of the element. propRanges has the [start, end] offsets of each attribute.
+// NOTE propsEnd is the offset after the last attribute, or after the tag name.
 export const parseMarkup = (source) => {
   let index = 0;
 
@@ -189,13 +191,25 @@ export const parseMarkup = (source) => {
     expect('<');
     const tag = readName();
     const props = {};
+    const propRanges = {};
+    let propsEnd = index;
+    const element = (children) => ({
+      tag,
+      props,
+      children,
+      line: lineAt(start),
+      start,
+      end: index,
+      propRanges,
+      propsEnd,
+    });
 
     for (;;) {
       skipSpace();
 
       if (peek('/>')) {
         index += 2;
-        return { tag, props, children: [], line: lineAt(start) };
+        return element([]);
       }
 
       if (peek('>')) {
@@ -209,6 +223,7 @@ export const parseMarkup = (source) => {
 
       const nameStart = index;
       const name = readName();
+      let end = index;
 
       if (name in props) {
         fail(`<${tag}> has "${name}" two times`, nameStart);
@@ -221,9 +236,13 @@ export const parseMarkup = (source) => {
         index++;
         skipSpace();
         props[name] = readAttributeValue();
+        end = index;
       } else {
         props[name] = true;
       }
+
+      propRanges[name] = [nameStart, end];
+      propsEnd = end;
     }
 
     const children = [];
@@ -249,7 +268,7 @@ export const parseMarkup = (source) => {
         skipSpace();
         expect('>');
 
-        return { tag, props, children, line: lineAt(start) };
+        return element(children);
       }
 
       if (peek('{')) {
