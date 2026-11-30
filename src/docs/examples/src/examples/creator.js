@@ -8,6 +8,7 @@ import {
   addFileElement,
   colliderElement,
   compose,
+  isFileNode,
   listTags,
   nodeAt,
   setColliderElement,
@@ -18,9 +19,23 @@ import {
 import { createFileDrop } from '../creator/drop';
 import { createEditor } from '../creator/editor';
 import { exportSimulation } from '../creator/export';
-import { addDroppedFiles, createFileNodes, fileTagOf } from '../creator/files';
+import {
+  addDroppedFiles,
+  createFileNodes,
+  fileTagOf,
+  getDroppedFile,
+  getNotKeptFiles,
+  listDroppedFiles,
+  setNotKeptFiles,
+} from '../creator/files';
 import { colliderIndexOf, createNodeGizmos } from '../creator/gizmos';
 import { scenes } from '../creator/scenes';
+import {
+  MAX_KEPT_FILE_SIZE,
+  readEditingState,
+  selectKeptFiles,
+  writeEditingState,
+} from '../creator/storage';
 import {
   SimulationVolume,
   MIN_PLAYBACK_SPEED,
@@ -34,12 +49,15 @@ const displaySize = 100.0;
 const applyDelay = 500;
 
 // NOTE Shows below the text when the composition has no error
-const hint = `Elements: ${listTags()}. Props are EmberGen node params. Click a node in the scene or in the text to transform it. Drop GLTF, FBX or WVDB files onto the window to add them. Generate Colliders makes boxes for the selected model, or for all models. Collision turns the selected collider on or off.`;
+const hint = `Elements: ${listTags()}. Props are EmberGen node params. Click a node in the scene or in the text to transform it. Drop GLTF, FBX or WVDB files onto the window to add them. Generate Colliders makes boxes for the selected model, or for all models. Collision turns the selected collider on or off. The page keeps the editing state, but not files larger than ${MAX_KEPT_FILE_SIZE / (1024 * 1024)} MB.`;
 
 // NOTE Distance between files of one drop, as a fraction of the longest domain side
 const dropSpacing = 0.25;
 
 const exportName = 'Export WVDB';
+
+// NOTE Milliseconds without a change before the editing state goes to IndexedDB
+const persistDelay = 300;
 
 // NOTE Default id of a <Model> element (composition.js)
 const defaultModelId = /^<Model> on line \d+/;
@@ -64,6 +82,40 @@ const colliderIdOf = (graph, index) => {
 let activeScene = Object.keys(scenes)[0];
 let composition = scenes[activeScene];
 let playbackSpeed = 1.0;
+// NOTE Value of the Lights field (utils/lights.js)
+let lightSetup = 'environment';
+// NOTE The saved editing state was read. Before this, a save could remove the saved state.
+let restored = false;
+let restorePromise = null;
+
+// NOTE Reads the saved editing state one time in each page load. A file dropped in this page stays.
+const restoreEditingState = () => {
+  restorePromise ??= readEditingState()
+    .then((saved) => {
+      if (saved) {
+        const { state, files } = saved;
+
+        if (typeof state.composition === 'string') composition = state.composition;
+        if (scenes[state.activeScene] !== undefined) activeScene = state.activeScene;
+        if (Number.isFinite(state.playbackSpeed)) {
+          playbackSpeed = Three.MathUtils.clamp(
+            state.playbackSpeed,
+            MIN_PLAYBACK_SPEED,
+            MAX_PLAYBACK_SPEED,
+          );
+        }
+        if (typeof state.lightSetup === 'string') lightSetup = state.lightSetup;
+
+        addDroppedFiles(files.filter(({ name }) => !getDroppedFile(name)));
+        setNotKeptFiles(state.notKept ?? {});
+      }
+
+      restored = true;
+    })
+    .catch((error) => console.error('Creator: could not read the editing state', error));
+
+  return restorePromise;
+};
 
 // NOTE Simulated time as m:ss
 const formatTime = (seconds) => {
@@ -134,6 +186,7 @@ export const exampleCreator = ({ scene }) => {
   let exportAbort = null;
   let applyTimer = null;
   let frameId = null;
+  let persistTimer = null;
   let active = true;
   // NOTE The renderer has WebGPU. The simulation can run.
   let ready = false;
@@ -141,6 +194,64 @@ export const exampleCreator = ({ scene }) => {
 
   // NOTE Sun and hemisphere light, and the "Lights" field (utils/lights.js)
   const lights = createSunHemiLights(scene);
+
+  // NOTE Files of the composition. Resources (.bin, textures) are kept while the composition has a model.
+  const isNeededFile = () => {
+    let graph = currentGraph;
+
+    try {
+      graph = compose(composition);
+    } catch {
+      // NOTE The text has a markup error. The last graph without an error is used.
+    }
+
+    const nodes = graph?.nodes ?? [];
+    const names = new Set(nodes.filter(isFileNode).map(({ params }) => params.file));
+    const hasModel = nodes.some(({ type }) => type === 'File: Model');
+
+    return (name) => names.has(name) || (hasModel && !fileTagOf(name));
+  };
+
+  // NOTE Giant files are not kept (storage.js). A needed file that is not in this page keeps its message.
+  const persist = () => {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+
+    if (!restored) {
+      return;
+    }
+
+    const isNeeded = isNeededFile();
+    const { kept, notKept } = selectKeptFiles(
+      listDroppedFiles().filter(({ name }) => isNeeded(name)),
+    );
+
+    Object.entries(getNotKeptFiles()).forEach(([name, reason]) => {
+      if (isNeeded(name) && !getDroppedFile(name)) notKept[name] = reason;
+    });
+
+    setNotKeptFiles(notKept);
+    writeEditingState({ composition, activeScene, playbackSpeed, lightSetup, notKept }, kept);
+  };
+
+  const schedulePersist = () => {
+    clearTimeout(persistTimer);
+    persistTimer = setTimeout(persist, persistDelay);
+  };
+
+  // NOTE The page can close after it is hidden. A change that waits is saved now.
+  const onVisibilityChange = () => {
+    if (document.visibilityState === 'hidden' && persistTimer !== null) persist();
+  };
+
+  document.addEventListener('visibilitychange', onVisibilityChange);
+
+  // NOTE ?demo=creator opens this demo again after the page closes (main.jsx). A demo change sets the old URL back.
+  const previousUrl = window.location.href;
+  const creatorUrl = new URL(previousUrl);
+
+  creatorUrl.searchParams.set('demo', 'creator');
+  window.history.replaceState(window.history.state, '', creatorUrl);
 
   // NOTE The domain bottom is on the ground of the environments, its center on the Y axis
   const placeVolume = ({ object, bbox }) => {
@@ -217,6 +328,8 @@ export const exampleCreator = ({ scene }) => {
   // NOTE A composition with an error keeps the last simulation and files. The error shows below the text.
   // NOTE File nodes do not change the simulation. Returns the graph, or null on an error.
   const apply = () => {
+    schedulePersist();
+
     if (!ready) {
       return null;
     }
@@ -262,6 +375,7 @@ export const exampleCreator = ({ scene }) => {
     onInput: (text) => {
       composition = text;
       scheduleApply();
+      schedulePersist();
     },
     // NOTE The caret in the text of a node selects its gizmo
     onCaret: (offset) => nodeGizmos.select(nodeAt(composition, offset)),
@@ -430,6 +544,7 @@ export const exampleCreator = ({ scene }) => {
   // NOTE The files of one drop stand in a row along the X axis.
   const dropFiles = (files, event) => {
     addDroppedFiles(files);
+    schedulePersist();
 
     if (!ready || !simulation) {
       return;
@@ -603,6 +718,7 @@ export const exampleCreator = ({ scene }) => {
           onChange: (value) => {
             playbackSpeed = value;
             simulation?.setPlaybackSpeed(value);
+            schedulePersist();
           },
         },
         {
@@ -643,7 +759,17 @@ export const exampleCreator = ({ scene }) => {
     },
     {
       folder: 'Scene',
-      children: [lights.lightSetupField],
+      children: [
+        {
+          ...lights.lightSetupField,
+          defaultValue: lightSetup,
+          onChange: (value) => {
+            lightSetup = value;
+            lights.lightSetupField.onChange(value);
+            schedulePersist();
+          },
+        },
+      ],
     },
   ]);
 
@@ -656,6 +782,13 @@ export const exampleCreator = ({ scene }) => {
     active = false;
     cancelAnimationFrame(frameId);
     clearTimeout(applyTimer);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    window.history.replaceState(window.history.state, '', previousUrl);
+
+    if (persistTimer !== null) {
+      persist();
+    }
+
     exportAbort?.abort();
     setLoading('creator-export', false);
     simulation?.dispose();
@@ -667,10 +800,24 @@ export const exampleCreator = ({ scene }) => {
   });
 
   // NOTE The solver runs in WebGPU compute shaders. WebGLRenderer has no init.
-  Promise.resolve(renderer.init?.()).then(() => {
+  Promise.all([renderer.init?.(), restoreEditingState()]).then(() => {
     // NOTE The user can change the demo before the renderer is ready
     if (!active) {
       return;
+    }
+
+    // NOTE The GUI and the text show the saved editing state
+    editor.setValue(composition);
+    showValue('scene', activeScene);
+    showValue('speed', playbackSpeed);
+
+    // NOTE A saved light setup that the field does not have is not used
+    if (!Object.values(lights.lightSetupField.options).includes(lightSetup)) {
+      lightSetup = lights.lightSetupField.defaultValue;
+    }
+
+    if (getController('lightSetup')?.getValue() !== lightSetup) {
+      getController('lightSetup')?.setValue(lightSetup);
     }
 
     if (renderer.isWebGLRenderer || renderer.backend?.isWebGLBackend) {
