@@ -34,7 +34,7 @@ const combustionProps = [
   'progressiveIgnition',
   'progressiveExtinction',
 ];
-const combustionOnlyProps = [
+export const combustionOnlyProps = [
   ...combustionProps,
   'flamesDissipation',
   'fuelDissipation',
@@ -392,7 +392,7 @@ const rangeOf = (node, key, value, fallback) => {
   return [value[0], value[1]];
 };
 
-const emissionMethods = ['noEmission', 'add', 'replace', 'addClamped'];
+export const emissionMethods = ['noEmission', 'add', 'replace', 'addClamped'];
 const emissionModes = {
   noEmission: 'none',
   add: 'add',
@@ -487,7 +487,7 @@ const resolveShape = (node, parent) => {
 };
 
 const BURST_MAX_SHAPES = 256;
-const burstOrders = [
+export const burstOrders = [
   'evenlyDistributed',
   'random',
   'centerToOutside',

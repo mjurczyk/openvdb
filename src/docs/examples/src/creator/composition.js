@@ -140,27 +140,12 @@ export const compose = (source) => {
 
 const flatten = (element) => [element, ...element.children.flatMap(flatten)];
 
-export const nodeAt = (source, offset) => {
-  let elements = null;
-
-  try {
-    elements = flatten(parseMarkup(source));
-  } catch {
-    return null;
-  }
-
-  const index = elements.findLastIndex(({ start, end }) => offset >= start && offset <= end);
-
-  return index === -1 ? null : index;
-};
-
 const transformDigits = { position: 3, rotation: 1 };
 
 const formatVector = (values, digits) =>
   `[${values.map((value) => String(Number(value.toFixed(digits)))).join(', ')}]`;
 
-const setAttribute = (source, element, name, text) => {
-  const attribute = `${name}={${text}}`;
+const setAttribute = (source, element, name, attribute) => {
   const range = element.propRanges[name];
 
   if (range) {
@@ -189,10 +174,53 @@ export const setTransform = (source, index, type, transform) =>
 
     return isVector(current) && formatVector(current, digits) === value
       ? text
-      : setAttribute(text, element, name, value);
+      : setAttribute(text, element, name, `${name}={${value}}`);
   }, source);
 
+const removeAttribute = (source, element, name) => {
+  const [start, end] = element.propRanges[name];
+  let at = start;
+
+  while (at > 0 && /\s/.test(source[at - 1])) at--;
+
+  return source.slice(0, at) + source.slice(end);
+};
+
 const quote = (text) => `"${text.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+
+const formatValue = (value) => {
+  if (typeof value === 'number') return String(Number(value.toPrecision(6)));
+  if (typeof value === 'string') return quote(value);
+  if (Array.isArray(value)) return `[${value.map(formatValue).join(', ')}]`;
+  if (value && typeof value === 'object') {
+    const entries = Object.entries(value).map(([key, each]) => `${key}: ${formatValue(each)}`);
+    return `{ ${entries.join(', ')} }`;
+  }
+  return String(value);
+};
+
+const attributeOf = (name, value) =>
+  typeof value === 'string' ? `${name}=${quote(value)}` : `${name}={${formatValue(value)}}`;
+
+export const elementOf = (tag, props, children = []) => {
+  const attributes = Object.entries(props).map(([name, value]) => attributeOf(name, value));
+  const open = [tag, ...attributes].join(' ');
+
+  return children.length === 0
+    ? `<${open} />`
+    : [`<${open}>`, ...children.map((child) => `  ${child}`), `</${tag}>`].join('\n');
+};
+
+export const setProps = (source, index, props) =>
+  Object.entries(props).reduce((text, [name, value]) => {
+    const element = flatten(parseMarkup(text))[index];
+
+    if (value === undefined) {
+      return element.propRanges[name] ? removeAttribute(text, element, name) : text;
+    }
+
+    return setAttribute(text, element, name, attributeOf(name, value));
+  }, source);
 
 const parseSimulation = (source) => {
   const root = parseMarkup(source);
@@ -208,18 +236,18 @@ const lineStartOf = (source, at) => source.lastIndexOf('\n', at - 1) + 1;
 const indentOf = (source, at) => source.slice(lineStartOf(source, at), at);
 const indentLines = (element, indent) => element.split('\n').join(`\n${indent}`);
 
-const addChildElement = (source, element) => {
-  const root = parseSimulation(source);
+const addChildElement = (source, element, parentIndex = 0) => {
+  const parent = flatten(parseSimulation(source))[parentIndex];
 
-  if (root.children.length === 0 && source.slice(root.end - 2, root.end) === '/>') {
-    const indent = indentOf(source, root.start);
+  if (parent.children.length === 0 && source.slice(parent.end - 2, parent.end) === '/>') {
+    const indent = indentOf(source, parent.start);
 
-    return `${source.slice(0, root.end - 2).trimEnd()}>\n${indent}  ${indentLines(element, `${indent}  `)}\n${indent}</Simulation>${source.slice(root.end)}`;
+    return `${source.slice(0, parent.end - 2).trimEnd()}>\n${indent}  ${indentLines(element, `${indent}  `)}\n${indent}</${parent.tag}>${source.slice(parent.end)}`;
   }
 
-  const close = source.lastIndexOf('</', root.end);
-  const first = root.children[0];
-  const indent = first ? indentOf(source, first.start) : `${indentOf(source, root.start)}  `;
+  const close = source.lastIndexOf('</', parent.end);
+  const first = parent.children[0];
+  const indent = first ? indentOf(source, first.start) : `${indentOf(source, parent.start)}  `;
   const childIndent = indent.trim() === '' ? indent : '  ';
   const lines = indentLines(element, childIndent);
 
@@ -231,6 +259,13 @@ const addChildElement = (source, element) => {
   }
 
   return `${source.slice(0, close)}\n${childIndent}${lines}\n${source.slice(close)}`;
+};
+
+export const addElement = (source, parentIndex, element) => {
+  const text = addChildElement(source, element, parentIndex);
+  const all = flatten(parseMarkup(text));
+
+  return { text, index: all.indexOf(all[parentIndex].children.at(-1)) };
 };
 
 export const addFileElement = (source, tag, file, position) =>
@@ -270,12 +305,4 @@ export const setColliderElement = (source, id, element) => {
   const lines = indentLines(element, indent.trim() === '' ? indent : '  ');
 
   return source.slice(0, old.start) + lines + source.slice(old.end);
-};
-
-export const setCollision = (source, index, collides) => {
-  const element = flatten(parseMarkup(source))[index];
-
-  return element?.tag === 'Collider'
-    ? setAttribute(source, element, 'ignoreCollisions', String(!collides))
-    : source;
 };

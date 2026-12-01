@@ -494,7 +494,7 @@ export const createNodeGizmos = ({ onTransform, onSelect = () => {} }) => {
     });
 
   const select = (index) => {
-    selected = index !== null && transformTypes.includes(nodes[index]?.type) ? index : null;
+    selected = index !== null && nodes[index] ? index : null;
 
     nodes.forEach(({ materials, color }, nodeIndex) =>
       materials.forEach((material) =>
@@ -506,8 +506,9 @@ export const createNodeGizmos = ({ onTransform, onSelect = () => {} }) => {
 
     gizmos.forEach((gizmo) => {
       const { object, type } = nodes[selected] ?? {};
+      const canMove = object && transformTypes.includes(type);
 
-      if (object && (gizmo.mode === 'translate' || canRotate(type))) {
+      if (canMove && (gizmo.mode === 'translate' || canRotate(type))) {
         gizmo.attach(object);
       } else {
         gizmo.detach();
