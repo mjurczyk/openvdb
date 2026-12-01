@@ -1,18 +1,12 @@
 import { Euler, MathUtils, Matrix3, Matrix4, Quaternion, Vector3 } from 'three';
 import { createAtmosphere, GRAVITY } from './atmosphere';
 
-// NOTE JSON form of an EmberGen node graph. Node types are EmberGen node names, params are flat camelCase
-// NOTE EmberGen parameter names, enum values are camelCase.
-
-// NOTE [INFERRED] Ambient temperature without an atmosphere. EmberGen docs do not state it.
 export const AMBIENT_TEMPERATURE = 300;
-// NOTE Vorticity confinement is explicit. A larger gain for each step grows without limit.
 const MAX_VORTICITY_STEP = 0.5;
-// NOTE Largest voxel count of the simulation on each axis
 export const MAX_VOXEL_COUNT = 100;
 
-// NOTE Props of each node: implemented, and documented by EmberGen but not implemented yet.
-// NOTE Anything else is unknown. Both other cases are errors, so a composition never silently loses a setting.
+const DEFAULT_DISSIPATION = { velocity: 5, temperature: 40, smoke: 25, flames: 20 };
+
 const transformProps = [
   'importControl',
   'positionInherit',
@@ -21,7 +15,6 @@ const transformProps = [
   'positionOffset',
   'rotationOffset',
 ];
-// NOTE Simulation props that need simulationMode "combustion"
 const combustionProps = [
   'generatedSmoke',
   'flameIntensity',
@@ -378,7 +371,6 @@ const checkNode = (node) => {
   });
 };
 
-// NOTE Enum values must be one of the documented options
 const oneOf = (node, key, value, options, fallback) => {
   if (value === undefined) return fallback;
   if (options.includes(value)) return value;
@@ -387,7 +379,6 @@ const oneOf = (node, key, value, options, fallback) => {
   );
 };
 
-// NOTE [min, max] props. min must not be above max.
 const rangeOf = (node, key, value, fallback) => {
   if (value === undefined) return fallback;
   if (
@@ -417,7 +408,6 @@ const toQuaternion = (rotation) =>
     new Euler(...rotation.map((degrees) => MathUtils.degToRad(degrees)), 'XYZ'),
   );
 
-// NOTE position and rotation are [x, y, z] numbers. No value: [0, 0, 0].
 const vectorOf = (node, key) => {
   const value = node.params[key] ?? [0, 0, 0];
   if (!Array.isArray(value) || value.length !== 3 || !value.every((n) => typeof n === 'number')) {
@@ -426,7 +416,6 @@ const vectorOf = (node, key) => {
   return value;
 };
 
-// NOTE Node space to the space of its parent: position in meters, rotation in degrees
 const nodeMatrix = (node) =>
   new Matrix4().compose(
     new Vector3(...vectorOf(node, 'position')),
@@ -434,7 +423,6 @@ const nodeMatrix = (node) =>
     new Vector3(1, 1, 1),
   );
 
-// NOTE World position and rotation of a node. The parent is the emitter or collider root of the node, or the world.
 const placementOf = (node, parent) => {
   const position = new Vector3();
   const quaternion = new Quaternion();
@@ -442,7 +430,6 @@ const placementOf = (node, parent) => {
   return { position, quaternion };
 };
 
-// NOTE World to node space, for the solver
 const inverseRotationOf = (quaternion) =>
   new Matrix3().setFromMatrix4(
     new Matrix4().makeRotationFromQuaternion(quaternion.clone().invert()),
@@ -499,7 +486,6 @@ const resolveShape = (node, parent) => {
   return { ...placement, type, radius };
 };
 
-// NOTE Largest amountOfShapes. The solver tests each voxel against each sphere.
 const BURST_MAX_SHAPES = 256;
 const burstOrders = [
   'evenlyDistributed',
@@ -513,13 +499,10 @@ const burstOrders = [
   'yAxisDownward',
   'zAxisDownward',
 ];
-// NOTE EmberGen is Z-up: its Y axis is world z, its Z axis is world y
 const emberAxis = { x: 'x', y: 'z', z: 'y' };
-// NOTE Golden ratio and plastic number fractions, for low-discrepancy sequences
 const GOLDEN = 0.6180339887;
 const PLASTIC = 0.7548776662;
 
-// NOTE Seeded random numbers from 0 to 1 (mulberry32)
 const randomOf = (seed) => {
   let state = Math.round(seed) >>> 0;
   return () => {
@@ -596,10 +579,8 @@ const resolveBurst = (node, parent) => {
   ).multiplyScalar(0.5);
   const random = randomOf(params.randomSeed ?? 0);
 
-  // NOTE Positions in the unit box or unit ball
   const units = Array.from({ length: count }, (_, index) => {
     if (distribution === 'ellipsoidEvenlyDistributed') {
-      // NOTE Fibonacci directions, plastic number radii, uniform in volume
       const y = 1 - (2 * (index + 0.5)) / count;
       const angle = 2 * Math.PI * GOLDEN * index;
       const ring = Math.sqrt(1 - y * y);
@@ -625,7 +606,6 @@ const resolveBurst = (node, parent) => {
   });
   const farthest = Math.max(...units.map((unit) => unit.length()), 1e-6);
 
-  // NOTE 0 to 1: first to last for the trigger order, small to large for the size
   const fraction = (order, unit, index, isSize) => {
     if (order === 'simultaneous') return 0;
     if (order === 'random') return random();
@@ -657,10 +637,8 @@ const resolveBurst = (node, parent) => {
     ...shapePlacementOf(node, parent),
     type: 'burst',
     burst: {
-      // NOTE A single burst without trigger never starts
       spheres: single && params.trigger === false ? [] : spheres,
       period: single ? 0 : burstDuration + Math.max(0, params.burstInterval ?? 0),
-      // NOTE Spawn area of the spheres, in shape space
       area: {
         shape: distribution.startsWith('box') ? 'box' : 'ellipsoid',
         size: half.clone().multiplyScalar(2),
@@ -669,7 +647,6 @@ const resolveBurst = (node, parent) => {
   };
 };
 
-// NOTE Without a parent, the shape is in the world. Emitter and collider shapes are in the root space of their node.
 export const resolveShapeNode = (node, parent = new Matrix4()) =>
   node.type === 'Shape: Burst' ? resolveBurst(node, parent) : resolveShape(node, parent);
 
@@ -713,7 +690,6 @@ const resolveForce = (node, parent) => {
     return {
       type: 'noise',
       activity: activityOf(params.forceActivity),
-      // NOTE The noise field moves and turns with the node
       position,
       inverseRotation: inverseRotationOf(quaternion),
       rotation: new Matrix3().setFromMatrix4(new Matrix4().makeRotationFromQuaternion(quaternion)),
@@ -745,7 +721,6 @@ const resolveForce = (node, parent) => {
   };
 };
 
-// NOTE Simulation › Combustion. null in smoke mode, where combustion props are errors.
 const resolveCombustion = (simulation) => {
   const { params } = simulation;
   if (params.simulationMode === 'coloredSmoke') {
@@ -774,8 +749,8 @@ const resolveCombustion = (simulation) => {
     temperatureGain: params.combustionTempGain ?? 800,
     flamesGain: (params.combustionFlamesGain ?? 1) * percent(params.flameIntensity, 100),
     fuelLoss: Math.max(0, params.combustionFuelLoss ?? 1),
-    smokeGain: percent(params.generatedSmoke, 100),
-    gasRelease: (params.combustionGasRelease ?? 1) * percent(params.expansion, 100),
+    smokeGain: percent(params.generatedSmoke, 30),
+    gasRelease: (params.combustionGasRelease ?? 1) * percent(params.expansion, 50),
     extinctionFlamesLoss: Math.max(0, params.extinctionFlamesLoss ?? 1),
     extinctionTemperature: params.extinctionSmokeTemp ?? 600,
     extinctionSmokeGain: params.extinctionSmokeGain ?? 0.5,
@@ -784,8 +759,7 @@ const resolveCombustion = (simulation) => {
   };
 };
 
-// NOTE Validates the graph and turns it into solver input. Throws on unknown nodes, pins and missing links.
-export const resolveGraph = (document) => {
+export const resolveGraph = (document, { presetVoxelCount = false } = {}) => {
   if (document.format !== 'webvdb-graph' || document.version !== 1) {
     throw new Error('Graph: expected format webvdb-graph, version 1');
   }
@@ -835,7 +809,6 @@ export const resolveGraph = (document) => {
 
   const emitters = inputs(simulation.id, 'emitters').map((node) => {
     const emitter = node;
-    // NOTE Emitter root: the shapes and forces of the emitter move and turn with it
     const root = nodeMatrix(emitter);
     const shapes = inputs(emitter.id, 'shapes').map((shape) => resolveShapeNode(shape, root));
     if (shapes.length === 0) throw new Error(`Emitter "${emitter.id}": connect a shape`);
@@ -876,10 +849,9 @@ export const resolveGraph = (document) => {
       `Simulation "${simulation.id}": voxelCount [x, y, z] and voxelSize are required`,
     );
   }
-  // NOTE Larger grids are too slow and use too much GPU memory
-  if (
-    !voxelCount.every((count) => Number.isInteger(count) && count >= 1 && count <= MAX_VOXEL_COUNT)
-  ) {
+
+  const limit = presetVoxelCount ? Infinity : MAX_VOXEL_COUNT;
+  if (!voxelCount.every((count) => Number.isInteger(count) && count >= 1 && count <= limit)) {
     throw new Error(
       `Simulation "${simulation.id}": voxelCount must be whole numbers from 1 to ${MAX_VOXEL_COUNT} on each axis`,
     );
@@ -925,7 +897,6 @@ export const resolveGraph = (document) => {
   if (!(stepsPerFrame >= 1)) throw new Error('Simulation: stepsPerFrame must be 1 or more');
   const vorticityIntensity = params.vorticityIntensity ?? 0;
   const largeVorticityIntensity = params.largeVorticityIntensity ?? 0;
-  // NOTE The vorticity mask is at most 1, so the sum limits the gain of each step
   const vorticityStep = (vorticityIntensity + largeVorticityIntensity) / (timestep * stepsPerFrame);
   if (vorticityStep > MAX_VORTICITY_STEP) {
     throw new Error(
@@ -959,7 +930,6 @@ export const resolveGraph = (document) => {
   if (!combustion && emitters.some((emitter) => emitter.fuel.mode !== 'none')) {
     throw new Error('Emitter: Volume: fuel emission needs Simulation simulationMode "combustion"');
   }
-
   return {
     voxelCount,
     voxelSize: params.voxelSize,
@@ -971,7 +941,6 @@ export const resolveGraph = (document) => {
     timestep,
     stepsPerFrame,
     freeze: params.freezeSimulation ?? false,
-    // NOTE The solver runs Jacobi steps in pairs
     solveIterations: Math.max(2, Math.ceil((params.solveIterations ?? 32) / 2) * 2),
     solidGround: params.solidGround ?? true,
     walls: {
@@ -999,11 +968,11 @@ export const resolveGraph = (document) => {
     smokeWeight: gravity * percent(params.smokeWeight, 0),
     fuelWeight: gravity * percent(params.fuelWeight, 0),
     gravity,
-    velocityKeep: 1 - percent(params.velocityDissipation, 0),
-    temperatureKeep: 1 - percent(params.temperatureDissipation, 20),
-    smokeKeep: 1 - percent(params.smokeDissipation, 0),
+    velocityKeep: 1 - percent(params.velocityDissipation, DEFAULT_DISSIPATION.velocity),
+    temperatureKeep: 1 - percent(params.temperatureDissipation, DEFAULT_DISSIPATION.temperature),
+    smokeKeep: 1 - percent(params.smokeDissipation, DEFAULT_DISSIPATION.smoke),
     fuelKeep: 1 - percent(params.fuelDissipation, 0),
-    flamesKeep: 1 - percent(params.flamesDissipation, 0),
+    flamesKeep: 1 - percent(params.flamesDissipation, DEFAULT_DISSIPATION.flames),
     smokeSubtract: percent(params.smokeDissipationSubtractive, 0),
     fuelSubtract: percent(params.fuelDissipationSubtractive, 0),
     flamesSubtract: percent(params.flamesDissipationSubtractive, 0),
@@ -1011,7 +980,6 @@ export const resolveGraph = (document) => {
     emitters,
     forces: forcesOf(simulation.id),
     colliders: inputs(simulation.id, 'colliders').map((collider) => {
-      // NOTE Collider root: the shapes of the collider move and turn with it
       const root = nodeMatrix(collider);
       const shapes = inputs(collider.id, 'shapes').map((shape) => resolveShapeNode(shape, root));
       if (shapes.length === 0) throw new Error(`Collider "${collider.id}": connect a shape`);
@@ -1021,7 +989,6 @@ export const resolveGraph = (document) => {
           `Collider "${collider.id}": ignoreCollisions and showCollider must be true or false`,
         );
       }
-      // NOTE collides: the shapes block the flow. show: the shapes show as meshes.
       return { shapes, collides: !ignoreCollisions, show: showCollider };
     }),
     atmosphere,
@@ -1033,7 +1000,6 @@ export const resolveGraph = (document) => {
   };
 };
 
-// NOTE Slicing mask of the Volume Processing node that reads the simulation. No node: the whole domain.
 const resolveOutput = (document, simulationId) => {
   const processing = document.connections
     .filter((connection) => connection.from === simulationId && connection.pin === 'simulation')

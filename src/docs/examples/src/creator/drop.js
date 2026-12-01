@@ -1,5 +1,3 @@
-// NOTE Files dropped onto the browser window. A text shows while files are over the window. dispose removes it.
-
 const style = `
 .creator-drop {
   position: fixed;
@@ -22,7 +20,6 @@ const style = `
 
 const hasFiles = (event) => [...(event.dataTransfer?.types ?? [])].includes('Files');
 
-// NOTE onDrop gets the files and the drop event
 export const createFileDrop = ({ text, onDrop }) => {
   const styleElement = document.createElement('style');
   styleElement.textContent = style;
@@ -35,7 +32,6 @@ export const createFileDrop = ({ text, onDrop }) => {
 
   const show = (visible) => element.classList.toggle('visible', visible);
 
-  // NOTE Without preventDefault the browser opens the file
   const onDragOver = (event) => {
     if (!hasFiles(event)) return;
 
@@ -44,7 +40,6 @@ export const createFileDrop = ({ text, onDrop }) => {
     show(true);
   };
 
-  // NOTE relatedTarget is null when the pointer leaves the window
   const onDragLeave = (event) => {
     if (event.relatedTarget === null) show(false);
   };

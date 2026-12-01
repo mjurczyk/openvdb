@@ -1,11 +1,9 @@
-// NOTE Text panel of the composition markup, on the left side of the page. A demo change removes it (dispose).
-
 const style = `
 .creator-editor {
   position: fixed;
   top: 56px;
   left: 8px;
-  bottom: 48px;
+  bottom: calc(var(--creator-timeline-top, 40px) + 8px);
   width: min(460px, calc(100vw - 16px));
   display: flex;
   flex-direction: column;
@@ -72,7 +70,6 @@ const style = `
 }
 `;
 
-// NOTE onCaret gets the caret offset after a click or a key in the text
 export const createEditor = ({ value, onInput, onCaret }) => {
   const styleElement = document.createElement('style');
   styleElement.textContent = style;
@@ -103,7 +100,6 @@ export const createEditor = ({ value, onInput, onCaret }) => {
     textarea.addEventListener(type, () => onCaret(textarea.selectionStart)),
   );
 
-  // NOTE Tab adds two spaces. Without this, Tab moves the focus out of the text.
   textarea.addEventListener('keydown', (event) => {
     if (event.key !== 'Tab' || event.shiftKey) {
       return;
@@ -121,14 +117,12 @@ export const createEditor = ({ value, onInput, onCaret }) => {
   document.body.appendChild(element);
 
   return {
-    // NOTE Keeps the scroll and the caret. A gizmo drag changes the text in each pointer move.
     setValue: (text) => {
       const { scrollTop, selectionStart, selectionEnd } = textarea;
       textarea.value = text;
       textarea.setSelectionRange(selectionStart, selectionEnd);
       textarea.scrollTop = scrollTop;
     },
-    // NOTE An error shows in red. null clears the message.
     setMessage: (text, isError = false) => {
       message.textContent = text ?? '';
       message.classList.toggle('error', isError);

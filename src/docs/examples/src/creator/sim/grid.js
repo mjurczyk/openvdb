@@ -1,7 +1,5 @@
-import { clamp, floor, int, ivec3, mix, uint, vec3 } from 'three/tsl';
-
-// NOTE Index math and trilinear sampling of one dense grid. Positions are voxel-center coordinates.
-export const createGrid = (nx, ny, nz) => {
+export const createGrid = (tsl, nx, ny, nz) => {
+  const { clamp, floor, int, ivec3, mix, uint, vec3 } = tsl;
   const maxCell = ivec3(nx - 1, ny - 1, nz - 1);
 
   const cellOf = (index) => {
@@ -9,7 +7,6 @@ export const createGrid = (nx, ny, nz) => {
     return ivec3(i.mod(nx), i.div(nx).mod(ny), i.div(nx * ny));
   };
   const indexOf = (cell) => uint(cell.x.add(cell.y.mul(nx)).add(cell.z.mul(nx * ny)));
-  // NOTE TSL types allow clamp on float vectors only. Whole voxel values stay exact in float.
   const clampedIndex = (cell) => indexOf(ivec3(clamp(vec3(cell), vec3(0), vec3(maxCell))));
   const isInside = (cell) =>
     cell.x
@@ -20,7 +17,6 @@ export const createGrid = (nx, ny, nz) => {
       .and(cell.y.lessThan(ny))
       .and(cell.z.lessThan(nz));
 
-  // NOTE The 8 voxels around a position, x fastest, then y, then z. Positions outside clamp to the edge voxels.
   const cornersVec4 = (buffer, position) => {
     const p = clamp(position, vec3(0), vec3(maxCell));
     const base = ivec3(floor(p));

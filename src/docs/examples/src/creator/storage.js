@@ -1,19 +1,13 @@
-// NOTE Editing state of the Creator demo in IndexedDB. The user can close the page and continue the editing later.
-// NOTE Without IndexedDB (private mode, blocked storage) the demo works and keeps nothing.
-
 const databaseName = 'openvdb-creator';
 const databaseVersion = 1;
 const stateKey = 'editing';
 
 const megabyte = 1024 * 1024;
 
-// NOTE A file larger than this is a giant asset. It is never kept.
 export const MAX_KEPT_FILE_SIZE = 64 * megabyte;
 
-// NOTE All kept files together. More files are not kept.
 export const MAX_KEPT_TOTAL_SIZE = 256 * megabyte;
 
-// NOTE Message for a file that was not kept. The user must drop it again after a reload.
 const sizeReason = (name) =>
   `"${name}" is larger than ${MAX_KEPT_FILE_SIZE / megabyte} MB. The page did not keep it. Drop "${name}" onto the window again.`;
 
@@ -35,7 +29,6 @@ const transactionDone = (transaction) =>
 
 let databasePromise = null;
 
-// NOTE Resolves null when the browser has no IndexedDB or does not open it
 const openDatabase = () => {
   databasePromise ??= new Promise((resolve) => {
     let request = null;
@@ -69,7 +62,6 @@ const openDatabase = () => {
   return databasePromise;
 };
 
-// NOTE Resolves { state, files } or null. state is the last saved object. files are the kept dropped files.
 export const readEditingState = async () => {
   const database = await openDatabase();
 
@@ -94,7 +86,6 @@ export const readEditingState = async () => {
   return { state, files };
 };
 
-// NOTE Splits the files into the files to keep and the reasons for the others, by name. The order sets the priority.
 export const selectKeptFiles = (files) => {
   const kept = [];
   const notKept = {};
@@ -114,16 +105,13 @@ export const selectKeptFiles = (files) => {
   return { kept, notKept };
 };
 
-// NOTE The same file is not written again
 const isSameFile = (record, file) =>
   record.size === file.size &&
   record.lastModified === file.lastModified &&
   record.type === file.type;
 
-// NOTE Writes are one after the other. The last write wins.
 let writeQueue = Promise.resolve();
 
-// NOTE Saves the state and makes the kept files the same as files. Other kept files are removed. One transaction.
 export const writeEditingState = (state, files) => {
   writeQueue = writeQueue
     .then(async () => {
@@ -140,7 +128,6 @@ export const writeEditingState = (state, files) => {
 
       transaction.objectStore('state').put(state, stateKey);
 
-      // NOTE The writes are in the success callback. After the callback the transaction can close.
       fileStore.getAll().onsuccess = ({ target: { result: records } }) => {
         records
           .filter(({ name }) => !names.has(name))

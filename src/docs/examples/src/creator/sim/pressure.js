@@ -1,18 +1,20 @@
-import { Fn, float, instanceIndex, instancedArray, ivec3, max, mix, select, vec3 } from 'three/tsl';
 import { createGrid } from './grid';
 
-// NOTE Weighted Jacobi smoother of the 7-point Laplacian. 6/7 damps the high frequencies best in 3D.
 const SMOOTH_WEIGHT = 6 / 7;
-// NOTE Smoothing sweeps before and after each coarse correction (one Jacobi pair)
 const SMOOTH_PAIRS = 1;
-// NOTE The coarsest level is at most this size on its smallest side
 const COARSEST_SIZE = 4;
-// NOTE A coarse voxel is solid when more than this many of its 8 children are solid
 const SOLID_CHILDREN = 4;
 
-// NOTE Solves laplacian(p) = divergence in the fluid voxels. Solid walls, solid ground and collider voxels are closed,
-// NOTE open faces have p = 0.
-export const createPressureSolver = (fine, pressure, pressureTemp, divergence, solid, options) => {
+export const createPressureSolver = (
+  tsl,
+  fine,
+  pressure,
+  pressureTemp,
+  divergence,
+  solid,
+  options,
+) => {
+  const { Fn, float, instanceIndex, instancedArray, ivec3, max, mix, select, vec3 } = tsl;
   const buffers = [];
   const levels = [
     { grid: fine, pressure, temp: pressureTemp, rhs: divergence, solid, spacing2: 1 },
@@ -22,9 +24,9 @@ export const createPressureSolver = (fine, pressure, pressureTemp, divergence, s
     for (;;) {
       const { grid, spacing2 } = levels[levels.length - 1];
       if (Math.min(grid.nx, grid.ny, grid.nz) <= COARSEST_SIZE) break;
-      // NOTE An odd side moves the coarse boundary by half a voxel, and the cycle diverges. Stop there.
       if (grid.nx % 2 || grid.ny % 2 || grid.nz % 2) break;
       const coarse = createGrid(
+        tsl,
         Math.ceil(grid.nx / 2),
         Math.ceil(grid.ny / 2),
         Math.ceil(grid.nz / 2),
@@ -47,14 +49,10 @@ export const createPressureSolver = (fine, pressure, pressureTemp, divergence, s
 
   const pressureAt = (level, buffer, cell, x, y, z) => {
     const next = cell.add(ivec3(x, y, z));
-    // NOTE Closed faces (solid walls, solid ground): the ghost is this voxel, no pressure change across the face.
-    // NOTE Open faces (top, open walls, open bottom): the ghost is the negative of this voxel, so p = 0 is exactly on the face on
-    // NOTE every multigrid level. A ghost of 0 puts the boundary at different places on each level and the cycle diverges.
     const center = buffer.element(level.grid.indexOf(cell));
     const closed = options.isClosedFace(x, y, z);
     const outside = closed ? center : center.negate();
     const inside = level.grid.isInside(next);
-    // NOTE A collider neighbor is closed too
     const neighbor = select(
       isSolid(level, next),
       center,
@@ -71,7 +69,6 @@ export const createPressureSolver = (fine, pressure, pressureTemp, divergence, s
       .add(pressureAt(level, buffer, cell, 0, 0, 1))
       .add(pressureAt(level, buffer, cell, 0, 0, -1));
 
-  // NOTE Collider voxels keep their value. Their neighbors never read it.
   const createJacobi = (level, source, target, weight) =>
     Fn(() => {
       const cell = level.grid.cellOf(instanceIndex);
@@ -84,7 +81,6 @@ export const createPressureSolver = (fine, pressure, pressureTemp, divergence, s
         .assign(select(isSolid(level, cell), value, mix(value, jacobi, weight)));
     })().compute(level.grid.count);
 
-  // NOTE Pairs end in level.pressure
   const jacobiPairs = (level, pairs, weight) => {
     const forward = createJacobi(level, level.pressure, level.temp, weight);
     const backward = createJacobi(level, level.temp, level.pressure, weight);
@@ -102,7 +98,6 @@ export const createPressureSolver = (fine, pressure, pressureTemp, divergence, s
     };
   }
 
-  // NOTE Coarse collider masks, by majority of the 8 children. Run once after the fine mask changes.
   const createSolidRestrict = (fineLevel, coarseLevel) =>
     Fn(() => {
       const coarseCell = coarseLevel.grid.cellOf(instanceIndex);
@@ -118,7 +113,6 @@ export const createPressureSolver = (fine, pressure, pressureTemp, divergence, s
         .assign(select(count.greaterThan(SOLID_CHILDREN), float(1), float(0)));
     })().compute(coarseLevel.grid.count);
 
-  // NOTE Residual of the 8 fine children, averaged over the fluid children. The coarse correction starts at 0.
   const createRestrict = (fineLevel, coarseLevel) =>
     Fn(() => {
       const coarseCell = coarseLevel.grid.cellOf(instanceIndex);
@@ -140,7 +134,6 @@ export const createPressureSolver = (fine, pressure, pressureTemp, divergence, s
       coarseLevel.pressure.element(instanceIndex).assign(0);
     })().compute(coarseLevel.grid.count);
 
-  // NOTE Adds the trilinear coarse correction to the fine level
   const createProlong = (fineLevel, coarseLevel) =>
     Fn(() => {
       const cell = fineLevel.grid.cellOf(instanceIndex);
@@ -159,7 +152,6 @@ export const createPressureSolver = (fine, pressure, pressureTemp, divergence, s
   const coarsest = levels[levels.length - 1];
   const coarseSolve = jacobiPairs(coarsest, options.solveIterations / 2, SMOOTH_WEIGHT);
 
-  // NOTE One V-cycle: smooth and restrict down, solve the coarsest level, prolong and smooth up
   const cycle = [];
   for (let l = 0; l < levels.length - 1; l++) cycle.push(...smooths[l], restricts[l]);
   cycle.push(...coarseSolve);

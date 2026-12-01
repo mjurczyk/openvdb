@@ -9,17 +9,11 @@ import dracoWrapper from 'three/examples/jsm/libs/draco/gltf/draco_wasm_wrapper.
 import { WVDBAnimationLoader } from 'three-openvdb';
 import { fitColliderBoxes, modelTriangles } from './autoCollider';
 import { isFileNode } from './composition';
-import { FLAME_PROPS } from './sim/SimulationVolume';
-
-// NOTE Dropped files in the scene: GLTF and FBX models (<Model>), WVDB volumes (<Volume>).
-// NOTE Each file node shows its own copy of the file. Its content stands with its bottom center on the node origin.
 
 const tagsByExtension = { gltf: 'Model', glb: 'Model', fbx: 'Model', wvdb: 'Volume' };
 
-// NOTE Dropped files by name, also the resources of a .gltf (.bin, textures). They stay when the user opens another demo.
 const droppedFiles = new Map();
 
-// NOTE Element tag of a file that can be a node, or null
 export const fileTagOf = (name) => tagsByExtension[name.split('.').pop().toLowerCase()] ?? null;
 
 export const addDroppedFiles = (files) =>
@@ -29,7 +23,6 @@ export const getDroppedFile = (name) => droppedFiles.get(name);
 
 export const listDroppedFiles = () => [...droppedFiles.values()];
 
-// NOTE Files that the page did not keep in IndexedDB (storage.js), by name: the message for the user
 let notKeptFiles = {};
 
 export const getNotKeptFiles = () => notKeptFiles;
@@ -38,10 +31,8 @@ export const setNotKeptFiles = (reasons) => {
   notKeptFiles = reasons;
 };
 
-// NOTE Error of a file that is not dropped in this page
 const missingFileError = (name) => notKeptFiles[name] ?? `drop "${name}" onto the window`;
 
-// NOTE Geometries, materials and textures of a loaded model. Copies of the model use the same ones.
 const disposeModel = (object) =>
   object.traverse(({ geometry, material }) => {
     geometry?.dispose();
@@ -52,15 +43,10 @@ const disposeModel = (object) =>
     });
   });
 
-// NOTE onChange runs when a file loads or fails. Then bounds and errors change.
 export const createFileNodes = ({ scene, onChange }) => {
-  // NOTE In simulation space, placed as the simulation volume
   const group = new Three.Group();
-  // NOTE Object URL of each dropped file
   const urls = new Map();
-  // NOTE Promise of { object, box } for each model file
   const models = new Map();
-  // NOTE { type, name, source, id, index, root, content, box, colliderBoxes, error, disposed, dispose } of each file node
   let entries = [];
   let dracoLoader = null;
   let dracoWrapperUrl = null;
@@ -72,7 +58,6 @@ export const createFileNodes = ({ scene, onChange }) => {
     return urls.get(file);
   };
 
-  // NOTE A .gltf or an FBX asks for its resources by name. They are dropped files.
   const manager = new Three.LoadingManager();
   manager.setURLModifier((url) => {
     if (/^(blob|data):/i.test(url)) return url;
@@ -81,7 +66,6 @@ export const createFileNodes = ({ scene, onChange }) => {
     try {
       name = decodeURIComponent(name);
     } catch {
-      // NOTE Not an encoded name. It stays as it is.
     }
 
     const file = droppedFiles.get(name);
@@ -89,7 +73,6 @@ export const createFileNodes = ({ scene, onChange }) => {
   });
 
   const parseGLTF = (buffer) => {
-    // NOTE The Draco decoder files are in the demo. The dev server changes JS files, so the wrapper is text.
     if (!dracoLoader) {
       dracoWrapperUrl = URL.createObjectURL(new Blob([dracoWrapper], { type: 'text/javascript' }));
       dracoLoader = new DRACOLoader().setDecoderPath({ js: dracoWrapperUrl, wasm: dracoWasmUrl });
@@ -104,7 +87,6 @@ export const createFileNodes = ({ scene, onChange }) => {
     );
   };
 
-  // NOTE GLTF is in meters. FBX UnitScaleFactor is centimeters for each unit.
   const parseModel = async (file) => {
     const buffer = await file.arrayBuffer();
     const object = new Three.Group();
@@ -133,7 +115,6 @@ export const createFileNodes = ({ scene, onChange }) => {
     return models.get(file);
   };
 
-  // NOTE Moves the content so that its bottom center is on the node origin. box is the content box before.
   const standOnOrigin = (entry, object, box) => {
     const offset = box.isEmpty()
       ? new Three.Vector3()
@@ -164,7 +145,6 @@ export const createFileNodes = ({ scene, onChange }) => {
     );
   };
 
-  // NOTE One frame. The flames grid is the emission, with the same values as the simulation preview.
   const loadVolumeEntry = (entry) => {
     const animation = new WVDBAnimationLoader()
       .setOptions({ levelSets: 'surface', emissiveGrid: 'flames' })
@@ -180,9 +160,9 @@ export const createFileNodes = ({ scene, onChange }) => {
         (error) => fail(entry, error),
       );
 
-    animation.temperatureRange = FLAME_PROPS.temperatureRange;
-    animation.emissiveIntensity = FLAME_PROPS.emissiveIntensity;
-    // NOTE dispose() also stops the download
+    animation.temperatureRange = [600, 7000];
+    animation.emissiveIntensity = 25;
+
     entry.dispose = () => animation.dispose();
   };
 
@@ -196,7 +176,6 @@ export const createFileNodes = ({ scene, onChange }) => {
       root,
       content,
       box: null,
-      // NOTE Collider boxes of a model in content space, made on the first request
       colliderBoxes: null,
       error: source ? null : missingFileError(name),
       disposed: false,
@@ -220,8 +199,6 @@ export const createFileNodes = ({ scene, onChange }) => {
 
   return {
     group,
-
-    // NOTE Scene objects for the file nodes of a graph. A node with the same file keeps its loaded copy.
     update: (graph) => {
       const unused = [...entries];
 
@@ -250,8 +227,6 @@ export const createFileNodes = ({ scene, onChange }) => {
 
       unused.forEach(disposeEntry);
     },
-
-    // NOTE Content box of each file node in node space, by graph node index. null while the file loads.
     bounds: () => {
       const bounds = [];
 
@@ -262,9 +237,6 @@ export const createFileNodes = ({ scene, onChange }) => {
 
       return bounds;
     },
-
-    // NOTE Approximate collider boxes { center, size } of a model node in node space, by graph node index.
-    // NOTE null while the file loads, if it failed, or for a volume node.
     colliderBoxes: (index) => {
       const entry = entries.find((each) => each.index === index);
 
@@ -281,8 +253,6 @@ export const createFileNodes = ({ scene, onChange }) => {
         size: size.clone().multiplyScalar(scale),
       }));
     },
-
-    // NOTE A resource of a model (.bin, texture) that was not kept shows while the scene has a model
     errors: () => {
       const hasModel = entries.some(({ type }) => type === 'File: Model');
       const resources = Object.entries(notKeptFiles)
@@ -296,7 +266,6 @@ export const createFileNodes = ({ scene, onChange }) => {
         ...resources,
       ];
     },
-
     dispose: () => {
       entries.forEach(disposeEntry);
       entries = [];
