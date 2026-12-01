@@ -1,45 +1,32 @@
-import { Box3, Mesh, MeshStandardMaterial, Vector3 } from 'three';
+import { Box3, Mesh, MeshStandardMaterial } from 'three';
 import { FrameVolume } from 'three-openvdb';
-import { cloudWaterExtinction } from './atmosphere';
 import { colliderMatrix, createColliderGeometry } from './colliderShape';
 import { FluidSolver } from './FluidSolver';
 import { resolveGraph } from './graph';
 
-// NOTE Playback shows frames at this rate at speed 1, as in EmberGen
 const PLAYBACK_FPS = 60;
 export const MIN_PLAYBACK_SPEED = 0.05;
 export const MAX_PLAYBACK_SPEED = 2;
-// NOTE Solver steps in one render frame: at most this many during playback (no spiral on slow frames),
-// NOTE about this many while seeking
 const MAX_PLAYBACK_STEPS = 4;
 const SEEK_STEPS = 8;
-// NOTE Output voxels on the longest side of the preview grid. The simulation keeps its full voxel count.
 const PREVIEW_SIZE = 64;
-// NOTE Optical depth of grid value 1.0 across the longest domain side. An atmosphere uses the cloud water extinction.
-const SMOKE_EXTINCTION = 1000;
-// NOTE Flames grid value 0 to 1 as temperature, with the emission values of the Rendering Frame explosion
-export const FLAME_PROPS = { temperatureRange: [600, 7000], emissiveIntensity: 25 };
-// NOTE Values of a resolved shape or force that come from the node transforms
+
 const PLACEMENT_KEYS = ['position', 'inverseRotation', 'rotation', 'axis'];
 
-// NOTE Runs a graph document on the GPU and shows a low resolution output grid as a FrameVolume.
-// NOTE With combustion, the flames grid is the emission.
 export class SimulationVolume {
   colliderMaterial = new MeshStandardMaterial({ color: 0x8a8f99, roughness: 0.8 });
   colliderGeometries = [];
-  // NOTE { mesh, shape } of each collider shape. The mesh follows the shape when it moves.
   colliderMeshes = [];
   accumulator = 0;
   reading = false;
-  // NOTE The grid changed after the last readback started
   dirty = false;
   disposed = false;
 
-  constructor(graph) {
-    const config = resolveGraph(graph);
-
-    // NOTE The preview output has no upscaling and no upscaling detail. Rendering stays cheap.
+  constructor(graph, { look, presetVoxelCount = false } = {}) {
+    const config = resolveGraph(graph, { presetVoxelCount });
     const previewScale = Math.min(1, PREVIEW_SIZE / Math.max(...config.voxelCount));
+
+    this.presetVoxelCount = presetVoxelCount;
     this.solver = new FluidSolver({ ...config, upscaling: previewScale, upscalingDetail: 0 });
     this.voxelCount = config.voxelCount;
     this.bbox = new Box3(
@@ -48,31 +35,14 @@ export class SimulationVolume {
     );
     this.hasFlames = config.combustion !== null;
 
-    // NOTE Cloud water extinction comes from the droplet size, at the domain center altitude
-    const { atmosphere } = config;
-    const size = this.bbox.getSize(new Vector3());
-    const extinction = atmosphere
-      ? cloudWaterExtinction(
-          atmosphere,
-          atmosphere.cloudWaterRange,
-          this.bbox.getCenter(new Vector3()).y,
-        ) * Math.max(size.x, size.y, size.z)
-      : SMOKE_EXTINCTION;
-
-    // NOTE Grid values are absolute amounts, so the mean density must not rescale them.
-    // NOTE No mipmaps: the CPU would build them again for each new grid.
     this.object = new FrameVolume(new Uint8Array(this.solver.outputCount), {
-      ...(this.hasFlames
-        ? { ...FLAME_PROPS, emissiveGrid: new Uint8Array(this.solver.outputCount) }
-        : {}),
-      extinction,
+      emissiveGrid: new Uint8Array(this.solver.outputCount),
       dimensions: this.solver.outputDimensions,
       bbox: this.bbox,
-      normalizeDensity: false,
       mipmaps: false,
     });
+    this.setLook(look);
 
-    // NOTE Collider shapes as meshes, in the same space as the grid. The volume stops at their depth.
     config.colliders
       .filter((collider) => collider.show)
       .forEach((collider) =>
@@ -82,12 +52,9 @@ export class SimulationVolume {
     this.state = {
       frame: 0,
       frameCount: config.playback.frameCount,
-      // NOTE Simulated seconds of the current frame
       time: 0,
-      playing: !config.freeze,
-      // NOTE Frame that a seek moves to, or null
+      playing: false,
       seekTarget: null,
-      // NOTE Playback rate multiplier. Display only: the frames are the same at every speed.
       playbackSpeed: 1,
     };
   }
@@ -96,8 +63,50 @@ export class SimulationVolume {
     return this.solver.outputDimensions;
   }
 
+  get emissiveChannel() {
+    const { emissiveGrid } = this.look;
+
+    return emissiveGrid === 'temperature' || (emissiveGrid === 'flames' && this.hasFlames)
+      ? emissiveGrid
+      : null;
+  }
+
+  setLook(look) {
+    const previousChannel = this.look ? this.emissiveChannel : null;
+    const volume = this.object;
+
+    this.look = { ...look };
+    volume.baseColor.set(look.baseColor);
+    volume.absorbance = look.absorbance;
+    volume.densityScale = look.densityScale;
+    volume.opacity = look.opacity;
+    volume.extinction = look.extinction;
+    volume.angstromExponent = look.angstromExponent;
+    volume.phase = look.phase;
+    volume.phaseG = look.phaseG;
+    volume.phaseBackG = look.phaseBackG;
+    volume.phaseBackWeight = look.phaseBackWeight;
+    volume.phaseGExponent = look.phaseGExponent;
+    volume.shadowSteps = look.shadowSteps;
+    volume.emissiveIntensity = look.emissiveIntensity;
+    volume.temperatureRange.set(look.temperatureMin, look.temperatureMax);
+    volume.emissionSpectrum = look.emissionSpectrum;
+
+    if (volume.normalizeDensity !== look.normalizeDensity) {
+      volume.normalizeDensity = look.normalizeDensity;
+      this.dirty = true;
+    }
+
+    if (this.emissiveChannel !== previousChannel) {
+      const texture = volume.volumes[0].emissiveMap3D;
+
+      texture.image.data = new Uint8Array(this.solver.outputCount);
+      texture.needsUpdate = true;
+      this.dirty = true;
+    }
+  }
+
   play() {
-    // NOTE Play at the last frame starts again from frame 0
     if (this.state.frame >= this.state.frameCount) this.seek(0);
     this.state.playing = true;
   }
@@ -106,15 +115,13 @@ export class SimulationVolume {
     this.state.playing = false;
   }
 
-  // NOTE Forward: steps on. Backward: reset and simulate again (the solver is deterministic).
   seek(frame) {
     const target = Math.round(Math.min(Math.max(frame, 0), this.state.frameCount));
     this.state.seekTarget = target === this.solver.frame ? null : target;
   }
 
-  // NOTE The same nodes with new transforms or collider collision. The solver uniforms change, the simulation goes on.
   setTransforms(graph) {
-    const next = resolveGraph(graph);
+    const next = resolveGraph(graph, { presetVoxelCount: this.presetVoxelCount });
     const { config } = this.solver;
     const copyPlacement = (to, from) => PLACEMENT_KEYS.forEach((key) => to[key]?.copy(from[key]));
     const copyAll = (to, from) => to.forEach((item, index) => copyPlacement(item, from[index]));
@@ -178,35 +185,58 @@ export class SimulationVolume {
     return stepped;
   }
 
-  // NOTE All channels use one GPU buffer, so the flames are read after the density
-  async readGrids(renderer) {
-    const density = await this.solver.readDensity(renderer);
-    const flames = this.hasFlames ? await this.solver.readChannel(renderer, 'flames') : null;
-    return { density, flames };
+  updateMipmaps() {
+    const { playing, seekTarget, frame, frameCount } = this.state;
+    const advancing = seekTarget !== null || (playing && frame < frameCount);
+
+    this.object.mipmaps = !advancing;
   }
 
-  // NOTE One readback at a time. The textures show the newest finished readback.
+  async readGrids(renderer) {
+    const channel = this.emissiveChannel;
+    const density = await this.solver.readDensity(renderer);
+    const emissive = channel ? await this.solver.readChannel(renderer, channel) : null;
+    return { density, emissive };
+  }
+
+  updateDensityStats(density) {
+    let sum = 0;
+    let count = 0;
+
+    for (let i = 0; i < density.length; i++) {
+      if (density[i] > 0) {
+        sum += density[i];
+        count++;
+      }
+    }
+
+    this.object.volumes[0].densityStats = { sum: sum / 255, count };
+    this.object.updateMeanDensity();
+  }
+
   update(renderer, delta) {
     if (this.runSteps(renderer, delta)) this.dirty = true;
     this.state.frame = this.solver.frame;
     this.state.time = this.solver.elapsed;
+    this.updateMipmaps();
     if (!this.dirty || this.reading) return;
 
     this.dirty = false;
     this.reading = true;
     this.readGrids(renderer)
-      .then(({ density, flames }) => {
+      .then(({ density, emissive }) => {
         if (this.disposed) return;
         const [volume] = this.object.volumes;
         volume.densityMap3D.image.data = density;
         volume.densityMap3D.needsUpdate = true;
-        if (flames) {
-          volume.emissiveMap3D.image.data = flames;
+        if (this.object.normalizeDensity) this.updateDensityStats(density);
+
+        if (emissive && this.emissiveChannel) {
+          volume.emissiveMap3D.image.data = emissive;
           volume.emissiveMap3D.needsUpdate = true;
         }
       })
       .catch((error) => {
-        // NOTE dispose stops the readback of the solver
         if (!this.disposed)
           console.error('SimulationVolume: could not read the output grid', error);
       })

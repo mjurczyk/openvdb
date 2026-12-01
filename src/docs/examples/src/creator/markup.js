@@ -1,12 +1,6 @@
-// NOTE Parser of the JSX-like composition markup. It does not run code: attribute values are literals.
-// NOTE <Tag name="text" count={1} list={[1, 2]} object={{ key: true }} flag />, children, {/* comments */}
-
 const isNameStart = (char) => /[A-Za-z_$]/.test(char);
 const isNameChar = (char) => /[A-Za-z0-9_$.-]/.test(char);
 
-// NOTE Returns the root element: { tag, props, children, line, start, end, propRanges, propsEnd }.
-// NOTE start and end are source offsets of the element. propRanges has the [start, end] offsets of each attribute.
-// NOTE propsEnd is the offset after the last attribute, or after the tag name.
 export const parseMarkup = (source) => {
   let index = 0;
 
@@ -29,7 +23,6 @@ export const parseMarkup = (source) => {
 
   const lineAt = (at) => source.slice(0, at).split('\n').length;
 
-  // NOTE Whitespace and JavaScript comments, between attributes and inside values
   const skipSpace = () => {
     for (;;) {
       if (/\s/.test(source[index] ?? '')) {
@@ -102,7 +95,6 @@ export const parseMarkup = (source) => {
     return Number(match[0]);
   };
 
-  // NOTE Literal values: numbers, text, true, false, arrays and objects
   const readValue = () => {
     skipSpace();
 
@@ -231,7 +223,6 @@ export const parseMarkup = (source) => {
 
       skipSpace();
 
-      // NOTE An attribute without a value is true, as in JSX
       if (peek('=')) {
         index++;
         skipSpace();
@@ -272,7 +263,6 @@ export const parseMarkup = (source) => {
       }
 
       if (peek('{')) {
-        // NOTE {/* comment */} in children, as in JSX
         index++;
         skipSpace();
         expect('}');

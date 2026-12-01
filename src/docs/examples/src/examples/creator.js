@@ -1,18 +1,20 @@
 import * as Three from 'three';
+import { frameRenderer } from 'three-openvdb';
 import { camera, renderer } from '../main';
 import { getController, setGuiFields, setDemoCleanup } from '../utils/gui';
 import { setLoading } from '../utils/loading';
-import { createSunHemiLights } from '../utils/lights';
-import { groundLevel } from '../utils/resources';
+import { createPhaseFields } from '../utils/phase';
+import { createSpectralFields } from '../utils/medium';
+import { createMultipleScatteringFields } from '../utils/scattering';
+import { createToneMappingField } from '../utils/toneMapping';
+import { groundLevel, setEnvironmentLights } from '../utils/resources';
 import {
   addFileElement,
   colliderElement,
   compose,
   isFileNode,
-  listTags,
   nodeAt,
   setColliderElement,
-  setCollision,
   setTransform,
   simulationGraphOf,
 } from '../creator/composition';
@@ -28,41 +30,39 @@ import {
   listDroppedFiles,
   setNotKeptFiles,
 } from '../creator/files';
-import { colliderIndexOf, createNodeGizmos } from '../creator/gizmos';
+import { createNodeGizmos } from '../creator/gizmos';
 import { scenes } from '../creator/scenes';
-import {
-  MAX_KEPT_FILE_SIZE,
-  readEditingState,
-  selectKeptFiles,
-  writeEditingState,
-} from '../creator/storage';
+import { readEditingState, selectKeptFiles, writeEditingState } from '../creator/storage';
+import { createTimeline } from '../creator/timeline';
+import { TEMPERATURE_OUTPUT_RANGE } from '../creator/sim/FluidSolver';
+import { AMBIENT_TEMPERATURE } from '../creator/sim/graph';
 import {
   SimulationVolume,
   MIN_PLAYBACK_SPEED,
   MAX_PLAYBACK_SPEED,
 } from '../creator/sim/SimulationVolume';
 
-// NOTE Longest side of the simulation domain in scene units
 const displaySize = 100.0;
 
-// NOTE Milliseconds without typing before a changed composition runs
 const applyDelay = 500;
 
-// NOTE Shows below the text when the composition has no error
-const hint = `Elements: ${listTags()}. Props are EmberGen node params. Click a node in the scene or in the text to transform it. Drop GLTF, FBX or WVDB files onto the window to add them. Generate Colliders makes boxes for the selected model, or for all models. Collision turns the selected collider on or off. The page keeps the editing state, but not files larger than ${MAX_KEPT_FILE_SIZE / (1024 * 1024)} MB.`;
-
-// NOTE Distance between files of one drop, as a fraction of the longest domain side
 const dropSpacing = 0.25;
 
 const exportName = 'Export WVDB';
 
-// NOTE Milliseconds without a change before the editing state goes to IndexedDB
 const persistDelay = 300;
 
-// NOTE Default id of a <Model> element (composition.js)
 const defaultModelId = /^<Model> on line \d+/;
 
-// NOTE Collider id of a model node. Models without an id use the file name, and a number from the second model of a file.
+const emissivePresets = {
+  none: null,
+  flames: { temperatureMin: 100.0, temperatureMax: 2000.0 },
+  temperature: {
+    temperatureMin: AMBIENT_TEMPERATURE,
+    temperatureMax: AMBIENT_TEMPERATURE + TEMPERATURE_OUTPUT_RANGE,
+  },
+};
+
 const colliderIdOf = (graph, index) => {
   const node = graph.nodes[index];
 
@@ -78,17 +78,28 @@ const colliderIdOf = (graph, index) => {
   return count > 1 ? `${file} collider ${count}` : `${file} collider`;
 };
 
-// NOTE The composition stays when the user opens another demo and comes back
+const voxelCountOf = (graph) =>
+  JSON.stringify(graph.nodes.find(({ type }) => type === 'Simulation')?.params.voxelCount);
+
+const presetVoxelCounts = new Set(
+  Object.values(scenes).map(({ composition }) => voxelCountOf(compose(composition))),
+);
+
+const isPresetVoxelCount = (graph) => presetVoxelCounts.has(voxelCountOf(graph));
+
+const renderingKeys = [
+  ...new Set(Object.values(scenes).flatMap(({ rendering }) => Object.keys(rendering.frameSettings))),
+];
+
 let activeScene = Object.keys(scenes)[0];
-let composition = scenes[activeScene];
+let composition = scenes[activeScene].composition;
 let playbackSpeed = 1.0;
-// NOTE Value of the Lights field (utils/lights.js)
-let lightSetup = 'environment';
-// NOTE The saved editing state was read. Before this, a save could remove the saved state.
+
+const look = { ...scenes[activeScene].look };
+
 let restored = false;
 let restorePromise = null;
 
-// NOTE Reads the saved editing state one time in each page load. A file dropped in this page stays.
 const restoreEditingState = () => {
   restorePromise ??= readEditingState()
     .then((saved) => {
@@ -104,7 +115,14 @@ const restoreEditingState = () => {
             MAX_PLAYBACK_SPEED,
           );
         }
-        if (typeof state.lightSetup === 'string') lightSetup = state.lightSetup;
+
+        Object.entries(state.look ?? {}).forEach(([key, value]) => {
+          const valid =
+            typeof value === typeof look[key] &&
+            (key !== 'emissiveGrid' || value in emissivePresets);
+
+          if (key in look && valid) look[key] = value;
+        });
 
         addDroppedFiles(files.filter(({ name }) => !getDroppedFile(name)));
         setNotKeptFiles(state.notKept ?? {});
@@ -117,15 +135,6 @@ const restoreEditingState = () => {
   return restorePromise;
 };
 
-// NOTE Simulated time as m:ss
-const formatTime = (seconds) => {
-  const whole = Math.floor(seconds);
-
-  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`;
-};
-
-// NOTE The graph without node ids, positions, rotations and collider collision. The same structure moves the simulation nodes.
-// NOTE The simulation is not built again.
 const structureOf = (graph) => {
   const indices = new Map(graph.nodes.map((node, index) => [node.id, index]));
 
@@ -143,7 +152,6 @@ const structureOf = (graph) => {
   });
 };
 
-// NOTE Shows a value in a GUI field without its onChange
 const showValue = (id, value) => {
   const controller = getController(id);
 
@@ -153,56 +161,80 @@ const showValue = (id, value) => {
   }
 };
 
+const hexOf = (color) => `#${new Three.Color(color).getHexString()}`;
+
 const downloadFile = (bytes, name) => {
   const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
   const link = document.createElement('a');
 
   link.href = url;
   link.download = name;
-  // NOTE Some browsers start the download only for a link in the document
   document.body.append(link);
   link.click();
   link.remove();
-  // NOTE The download reads the URL after the click
   setTimeout(() => URL.revokeObjectURL(url));
 };
 
 export const exampleCreator = ({ scene }) => {
   let simulation = null;
-  // NOTE Graph document of the simulation, as JSON. The same graph does not build the simulation again.
   let simulationKey = null;
   let simulationStructure = null;
-  // NOTE Graph of the simulation that shows, with the newest node transforms. It has no file nodes.
   let simulationGraph = null;
-  // NOTE structureOf the graph of the gizmos, with file nodes
   let gizmoStructure = null;
-  // NOTE Error of the composition text, or null
   let textError = null;
-  // NOTE Graph of the last composition without an error, with file nodes
   let currentGraph = null;
-  // NOTE Graph node index of the selected gizmo, or null
   let selectedNode = null;
-  // NOTE Stops a running export. null when no export runs.
   let exportAbort = null;
   let applyTimer = null;
   let frameId = null;
   let persistTimer = null;
   let active = true;
-  // NOTE The renderer has WebGPU. The simulation can run.
   let ready = false;
-  let playName = 'Pause';
 
-  // NOTE Sun and hemisphere light, and the "Lights" field (utils/lights.js)
-  const lights = createSunHemiLights(scene);
+  setEnvironmentLights(scene, true);
 
-  // NOTE Files of the composition. Resources (.bin, textures) are kept while the composition has a model.
+  const savedRendering = {
+    frameSettings: Object.fromEntries(renderingKeys.map((key) => [key, frameRenderer.settings[key]])),
+    toneMapping: renderer.toneMapping,
+    toneMappingExposure: renderer.toneMappingExposure,
+  };
+
+  const applyRendering = (rendering) => {
+    Object.assign(frameRenderer.settings, savedRendering.frameSettings, rendering.frameSettings);
+    renderer.toneMapping = rendering.toneMapping ?? savedRendering.toneMapping;
+    renderer.toneMappingExposure =
+      rendering.toneMappingExposure ?? savedRendering.toneMappingExposure;
+
+    showValue('multipleScattering', frameRenderer.settings.multipleScattering);
+    showValue('spectral', frameRenderer.settings.spectral);
+    showValue('toneMapping', renderer.toneMapping);
+  };
+
+  const showLook = () => {
+    showValue('emissiveGrid', look.emissiveGrid);
+    showValue('fogColor', hexOf(look.baseColor));
+    [
+      'absorbance',
+      'densityScale',
+      'opacity',
+      'extinction',
+      'phaseG',
+      'phaseBackG',
+      'phaseBackWeight',
+      'phaseGExponent',
+      'emissiveIntensity',
+      'temperatureMin',
+      'temperatureMax',
+      'angstromExponent',
+    ].forEach((key) => showValue(key, look[key]));
+  };
+
   const isNeededFile = () => {
     let graph = currentGraph;
 
     try {
       graph = compose(composition);
     } catch {
-      // NOTE The text has a markup error. The last graph without an error is used.
     }
 
     const nodes = graph?.nodes ?? [];
@@ -212,7 +244,6 @@ export const exampleCreator = ({ scene }) => {
     return (name) => names.has(name) || (hasModel && !fileTagOf(name));
   };
 
-  // NOTE Giant files are not kept (storage.js). A needed file that is not in this page keeps its message.
   const persist = () => {
     clearTimeout(persistTimer);
     persistTimer = null;
@@ -231,7 +262,16 @@ export const exampleCreator = ({ scene }) => {
     });
 
     setNotKeptFiles(notKept);
-    writeEditingState({ composition, activeScene, playbackSpeed, lightSetup, notKept }, kept);
+    writeEditingState(
+      {
+        composition,
+        activeScene,
+        playbackSpeed,
+        look: { ...look, baseColor: hexOf(look.baseColor) },
+        notKept,
+      },
+      kept,
+    );
   };
 
   const schedulePersist = () => {
@@ -239,21 +279,18 @@ export const exampleCreator = ({ scene }) => {
     persistTimer = setTimeout(persist, persistDelay);
   };
 
-  // NOTE The page can close after it is hidden. A change that waits is saved now.
   const onVisibilityChange = () => {
     if (document.visibilityState === 'hidden' && persistTimer !== null) persist();
   };
 
   document.addEventListener('visibilitychange', onVisibilityChange);
 
-  // NOTE ?demo=creator opens this demo again after the page closes (main.jsx). A demo change sets the old URL back.
   const previousUrl = window.location.href;
   const creatorUrl = new URL(previousUrl);
 
   creatorUrl.searchParams.set('demo', 'creator');
   window.history.replaceState(window.history.state, '', creatorUrl);
 
-  // NOTE The domain bottom is on the ground of the environments, its center on the Y axis
   const placeVolume = ({ object, bbox }) => {
     const size = bbox.getSize(new Three.Vector3());
     const center = bbox.getCenter(new Three.Vector3());
@@ -263,30 +300,17 @@ export const exampleCreator = ({ scene }) => {
     object.position.set(-center.x * scale, groundLevel - bbox.min.y * scale, -center.z * scale);
   };
 
-  const showPreviewGrid = () => {
-    const { outputDimensions, voxelCount } = simulation;
-
-    showValue('preview', `${outputDimensions.join(' × ')} of ${voxelCount.join(' × ')}`);
-  };
-
-  // NOTE Longest side of the simulation domain in meters
   const domainSize = () => {
     const size = simulation.bbox.getSize(new Three.Vector3());
     return Math.max(size.x, size.y, size.z);
   };
 
-  // NOTE File errors show below the text when the composition has no error
   const showMessage = () => {
-    const errors = fileNodes.errors();
+    const errors = textError ? [textError] : fileNodes.errors();
 
-    if (textError) {
-      editor.setMessage(textError, true);
-    } else {
-      editor.setMessage(errors.length > 0 ? errors.join('\n') : hint, errors.length > 0);
-    }
+    editor.setMessage(errors.length > 0 ? errors.join('\n') : null, true);
   };
 
-  // NOTE Throws on an error. Returns true if the simulation is new.
   const applySimulation = (graph) => {
     const key = JSON.stringify(graph);
 
@@ -294,7 +318,6 @@ export const exampleCreator = ({ scene }) => {
       return false;
     }
 
-    // NOTE Only positions or rotations changed: the simulation goes on with the nodes at their new place
     if (simulation && structureOf(graph) === simulationStructure) {
       simulation.setTransforms(graph);
       simulationKey = key;
@@ -302,7 +325,10 @@ export const exampleCreator = ({ scene }) => {
       return false;
     }
 
-    const next = new SimulationVolume(graph);
+    const next = new SimulationVolume(graph, {
+      look,
+      presetVoxelCount: isPresetVoxelCount(graph),
+    });
 
     if (simulation) {
       scene.remove(simulation.object);
@@ -319,14 +345,9 @@ export const exampleCreator = ({ scene }) => {
     placeVolume({ object: nodeGizmos.group, bbox: simulation.bbox });
     placeVolume({ object: fileNodes.group, bbox: simulation.bbox });
 
-    getController('frame')?.max(simulation.state.frameCount);
-    showPreviewGrid();
-
     return true;
   };
 
-  // NOTE A composition with an error keeps the last simulation and files. The error shows below the text.
-  // NOTE File nodes do not change the simulation. Returns the graph, or null on an error.
   const apply = () => {
     schedulePersist();
 
@@ -359,7 +380,6 @@ export const exampleCreator = ({ scene }) => {
       nodeGizmos.update(graph);
     }
 
-    showCollision();
     showMessage();
 
     return graph;
@@ -377,47 +397,9 @@ export const exampleCreator = ({ scene }) => {
       scheduleApply();
       schedulePersist();
     },
-    // NOTE The caret in the text of a node selects its gizmo
     onCaret: (offset) => nodeGizmos.select(nodeAt(composition, offset)),
   });
 
-  // NOTE The Collision field shows the collider of the selected node. Without a collider the field is disabled.
-  const showCollision = () => {
-    const index = colliderIndexOf(currentGraph, selectedNode);
-    const controller = getController('collision');
-
-    controller?.enable(index !== null);
-    showValue('collision', index === null || !currentGraph.nodes[index].params.ignoreCollisions);
-  };
-
-  // NOTE The simulation goes on. The flow goes through a collider without collision.
-  const changeCollision = (collides) => {
-    const index = colliderIndexOf(currentGraph, selectedNode);
-
-    if (index === null) {
-      return;
-    }
-
-    let text = null;
-
-    try {
-      text = setCollision(composition, index, collides);
-    } catch {
-      // NOTE The text has a markup error. The text and the simulation stay.
-      return;
-    }
-
-    if (text === composition) {
-      return;
-    }
-
-    composition = text;
-    editor.setValue(text);
-    clearTimeout(applyTimer);
-    apply();
-  };
-
-  // NOTE Boxes that fill each loaded model: the selected model, else all models. A new collider replaces the old one.
   const generateColliders = () => {
     clearTimeout(applyTimer);
 
@@ -454,7 +436,6 @@ export const exampleCreator = ({ scene }) => {
     try {
       colliders.forEach(({ node, id, boxes }) => {
         const { position = [0, 0, 0], rotation = [0, 0, 0] } = node.params;
-        // NOTE A new collider keeps the collision of the old one
         const old = graph.nodes.find((each) => each.type === 'Collider' && each.id === id);
         const collides = !old?.params.ignoreCollisions;
         const element = colliderElement(id, position, rotation, boxes, collides);
@@ -472,7 +453,6 @@ export const exampleCreator = ({ scene }) => {
     composition = text;
     editor.setValue(text);
 
-    // NOTE The last new collider shows its handles and its collision
     const next = apply();
     const index = next?.nodes.findIndex(({ id }) => id === colliders.at(-1).id) ?? -1;
 
@@ -481,11 +461,9 @@ export const exampleCreator = ({ scene }) => {
     }
   };
 
-  // NOTE A gizmo drag writes the node position and rotation to the text, and the simulation follows at once
   const nodeGizmos = createNodeGizmos({
     onSelect: (index) => {
       selectedNode = index;
-      showCollision();
     },
     onTransform: (index, type, transform) => {
       let text = null;
@@ -493,7 +471,6 @@ export const exampleCreator = ({ scene }) => {
       try {
         text = setTransform(composition, index, type, transform);
       } catch {
-        // NOTE The text has a markup error. The text and the simulation stay.
         return;
       }
 
@@ -508,7 +485,6 @@ export const exampleCreator = ({ scene }) => {
     },
   });
 
-  // NOTE A loaded file shows its content box. A file that fails shows its error.
   const fileNodes = createFileNodes({
     scene,
     onChange: () => {
@@ -517,7 +493,6 @@ export const exampleCreator = ({ scene }) => {
     },
   });
 
-  // NOTE Where the pointer drops: on the floor of the domain, inside the domain, in simulation space
   const dropPoint = (event) => {
     const { bbox } = simulation;
     const rect = renderer.domElement.getBoundingClientRect();
@@ -540,8 +515,6 @@ export const exampleCreator = ({ scene }) => {
     return hit ? hit.clamp(bbox.min, bbox.max) : center;
   };
 
-  // NOTE Each GLTF, FBX and WVDB file is a new node at the drop point. Other files are resources of a GLTF or FBX.
-  // NOTE The files of one drop stand in a row along the X axis.
   const dropFiles = (files, event) => {
     addDroppedFiles(files);
     schedulePersist();
@@ -575,7 +548,6 @@ export const exampleCreator = ({ scene }) => {
     editor.setValue(text);
     clearTimeout(applyTimer);
 
-    // NOTE The last new node shows its move and rotate handles
     const graph = apply();
 
     if (graph) {
@@ -588,19 +560,20 @@ export const exampleCreator = ({ scene }) => {
     onDrop: dropFiles,
   });
 
-  // NOTE The GUI follows the playback
-  const updatePlayback = () => {
-    const { playing, frame, seekTarget, time } = simulation.state;
-    if (playName !== (playing ? 'Pause' : 'Play')) {
-      playName = playing ? 'Pause' : 'Play';
-      getController('play')?.name(playName);
-    }
+  const timeline = createTimeline({
+    speed: playbackSpeed,
+    minSpeed: MIN_PLAYBACK_SPEED,
+    maxSpeed: MAX_PLAYBACK_SPEED,
+    onPlay: () => simulation?.play(),
+    onPause: () => simulation?.pause(),
+    onSeek: (frame) => simulation?.seek(frame),
+    onSpeed: (value) => {
+      playbackSpeed = value;
+      simulation?.setPlaybackSpeed(value);
+      schedulePersist();
+    },
+  });
 
-    showValue('frame', seekTarget ?? frame);
-    showValue('time', seekTarget !== null ? 'Simulating...' : formatTime(time));
-  };
-
-  // NOTE Exports the frame that shows. The preview pauses on it.
   const startExport = () => {
     if (!ready || !simulation || exportAbort) {
       return;
@@ -618,6 +591,7 @@ export const exampleCreator = ({ scene }) => {
 
     exportSimulation(simulationGraph, target, renderer, {
       signal: controller.signal,
+      presetVoxelCount: isPresetVoxelCount(simulationGraph),
       onProgress: (fraction) =>
         button?.name(
           fraction < 1 ? `Exporting... ${Math.floor(fraction * 100)}%` : 'Writing WVDB...',
@@ -625,7 +599,6 @@ export const exampleCreator = ({ scene }) => {
     })
       .then((bytes) => downloadFile(bytes, `creator_frame_${String(target).padStart(4, '0')}.wvdb`))
       .catch((error) => {
-        // NOTE The demo closed. Its cleanup stopped the export.
         if (controller.signal.aborted) {
           return;
         }
@@ -654,8 +627,14 @@ export const exampleCreator = ({ scene }) => {
 
     if (simulation) {
       simulation.update(renderer, delta);
-      updatePlayback();
+      timeline.update(simulation.state);
     }
+  };
+
+  const setLookParam = (key) => (value) => {
+    look[key] = value;
+    simulation?.setLook(look);
+    schedulePersist();
   };
 
   setGuiFields([
@@ -668,64 +647,20 @@ export const exampleCreator = ({ scene }) => {
           defaultValue: activeScene,
           options: Object.fromEntries(Object.keys(scenes).map((name) => [name, name])),
           onChange: (value) => {
-            // NOTE The GUI calls onChange with the default value. That keeps the edited text.
             if (value === activeScene) {
               return;
             }
 
             activeScene = value;
-            composition = scenes[value];
+            composition = scenes[value].composition;
+            Object.assign(look, scenes[value].look);
+            showLook();
+            applyRendering(scenes[value].rendering);
+            simulation?.setLook(look);
             editor.setValue(composition);
             clearTimeout(applyTimer);
             apply();
           },
-        },
-      ],
-    },
-    {
-      folder: 'Playback',
-      children: [
-        {
-          id: 'play',
-          name: playName,
-          onClick: () => {
-            if (simulation?.state.playing) {
-              simulation.pause();
-            } else {
-              simulation?.play();
-            }
-          },
-        },
-        {
-          id: 'frame',
-          name: 'Frame',
-          defaultValue: 0,
-          min: 0,
-          max: 1,
-          onChange: (value) => simulation?.seek(value),
-        },
-        {
-          id: 'time',
-          name: 'Time',
-          defaultValue: formatTime(0),
-        },
-        {
-          id: 'speed',
-          name: 'Speed',
-          defaultValue: playbackSpeed,
-          min: MIN_PLAYBACK_SPEED,
-          max: MAX_PLAYBACK_SPEED,
-          onChange: (value) => {
-            playbackSpeed = value;
-            simulation?.setPlaybackSpeed(value);
-            schedulePersist();
-          },
-        },
-        {
-          // NOTE Output voxels of the preview, of the simulation voxels
-          id: 'preview',
-          name: 'Preview Grid',
-          defaultValue: '',
         },
       ],
     },
@@ -737,20 +672,12 @@ export const exampleCreator = ({ scene }) => {
           name: 'Generate Colliders',
           onClick: generateColliders,
         },
-        {
-          // NOTE Collision of the selected collider, or of the collider of the selected shape
-          id: 'collision',
-          name: 'Collision',
-          defaultValue: true,
-          onChange: changeCollision,
-        },
       ],
     },
     {
       folder: 'Export',
       children: [
         {
-          // NOTE The frame that shows, simulated again at full quality
           id: 'export',
           name: exportName,
           onClick: startExport,
@@ -758,25 +685,106 @@ export const exampleCreator = ({ scene }) => {
       ],
     },
     {
-      folder: 'Scene',
+      folder: 'Rendering',
+      closed: true,
+      children: [...createMultipleScatteringFields(), createToneMappingField()],
+    },
+    {
+      folder: 'Volume',
       children: [
         {
-          ...lights.lightSetupField,
-          defaultValue: lightSetup,
+          id: 'emissiveGrid',
+          name: 'Emissive Grid',
+          defaultValue: look.emissiveGrid,
+          options: {
+            None: 'none',
+            flames: 'flames',
+            temperature: 'temperature',
+          },
           onChange: (value) => {
-            lightSetup = value;
-            lights.lightSetupField.onChange(value);
+            if (value === look.emissiveGrid) {
+              return;
+            }
+
+            look.emissiveGrid = value;
+            Object.assign(look, emissivePresets[value]);
+            showValue('temperatureMin', look.temperatureMin);
+            showValue('temperatureMax', look.temperatureMax);
+            simulation?.setLook(look);
             schedulePersist();
           },
         },
+        {
+          id: 'fogColor',
+          name: 'Base Color',
+          defaultValue: hexOf(look.baseColor),
+          onChange: setLookParam('baseColor'),
+        },
+        {
+          id: 'absorbance',
+          name: 'Absorbance',
+          defaultValue: look.absorbance,
+          min: 0.0,
+          max: 3.0,
+          onChange: setLookParam('absorbance'),
+        },
+        {
+          id: 'densityScale',
+          name: 'Density Scale',
+          defaultValue: look.densityScale,
+          min: 0.0,
+          max: 1.0,
+          onChange: setLookParam('densityScale'),
+        },
+        {
+          id: 'opacity',
+          name: 'Opacity',
+          defaultValue: look.opacity,
+          min: 0.0,
+          max: 1.0,
+          onChange: setLookParam('opacity'),
+        },
+        {
+          id: 'extinction',
+          name: 'Extinction',
+          defaultValue: look.extinction,
+          min: 1.0,
+          max: 1000.0,
+          onChange: setLookParam('extinction'),
+        },
+        ...createPhaseFields(look, setLookParam),
+        {
+          id: 'emissiveIntensity',
+          name: 'Emissive Intensity',
+          defaultValue: look.emissiveIntensity,
+          min: 0.0,
+          max: 50.0,
+          onChange: setLookParam('emissiveIntensity'),
+        },
+        {
+          id: 'temperatureMin',
+          name: 'Temperature Min (K)',
+          defaultValue: look.temperatureMin,
+          min: 0.0,
+          max: 3000.0,
+          onChange: setLookParam('temperatureMin'),
+        },
+        {
+          id: 'temperatureMax',
+          name: 'Temperature Max (K)',
+          defaultValue: look.temperatureMax,
+          min: 1000.0,
+          max: 12000.0,
+          onChange: setLookParam('temperatureMax'),
+        },
       ],
     },
+    {
+      folder: 'Spectral',
+      closed: true,
+      children: createSpectralFields(look, setLookParam),
+    },
   ]);
-
-  getController('frame')?.step(1);
-  getController('time')?.disable();
-  getController('preview')?.disable();
-  getController('collision')?.disable();
 
   setDemoCleanup(() => {
     active = false;
@@ -793,32 +801,26 @@ export const exampleCreator = ({ scene }) => {
     setLoading('creator-export', false);
     simulation?.dispose();
     simulation = null;
+    Object.assign(frameRenderer.settings, savedRendering.frameSettings);
+    renderer.toneMapping = savedRendering.toneMapping;
+    renderer.toneMappingExposure = savedRendering.toneMappingExposure;
     nodeGizmos.dispose();
     fileDrop.dispose();
     fileNodes.dispose();
     editor.dispose();
+    timeline.dispose();
   });
 
-  // NOTE The solver runs in WebGPU compute shaders. WebGLRenderer has no init.
   Promise.all([renderer.init?.(), restoreEditingState()]).then(() => {
-    // NOTE The user can change the demo before the renderer is ready
     if (!active) {
       return;
     }
 
-    // NOTE The GUI and the text show the saved editing state
     editor.setValue(composition);
     showValue('scene', activeScene);
-    showValue('speed', playbackSpeed);
-
-    // NOTE A saved light setup that the field does not have is not used
-    if (!Object.values(lights.lightSetupField.options).includes(lightSetup)) {
-      lightSetup = lights.lightSetupField.defaultValue;
-    }
-
-    if (getController('lightSetup')?.getValue() !== lightSetup) {
-      getController('lightSetup')?.setValue(lightSetup);
-    }
+    showLook();
+    applyRendering(scenes[activeScene].rendering);
+    timeline.setSpeed(playbackSpeed);
 
     if (renderer.isWebGLRenderer || renderer.backend?.isWebGLBackend) {
       editor.setMessage('The simulation needs WebGPU. This browser or renderer uses WebGL.', true);

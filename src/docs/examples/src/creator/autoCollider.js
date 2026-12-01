@@ -1,17 +1,10 @@
 import { Box3, Matrix4, Vector3 } from 'three';
 
-// NOTE Approximate collider of a model: boxes that fill the model voxels.
-// NOTE The model triangles go into a coarse grid. The inside of closed surfaces is solid too.
-
-// NOTE Grid cells on the longest side of the first try. Each next try has fewer cells.
 const START_RESOLUTION = 24;
 const RESOLUTION_STEP = 0.75;
-// NOTE Largest count of grid boxes before the join. The join tests each pair of boxes.
 const MAX_GRID_BOXES = 256;
-// NOTE The solver tests each voxel against each box, and each box is a line of the composition
 export const MAX_COLLIDER_BOXES = 16;
 
-// NOTE Triangle corners of all meshes in object space, 9 numbers for each triangle
 export const modelTriangles = (object) => {
   const values = [];
   const toObject = new Matrix4();
@@ -56,7 +49,6 @@ export const modelTriangles = (object) => {
   return new Float32Array(values);
 };
 
-// NOTE 1 in each cell that a triangle touches. Triangles are sampled at half a cell.
 const markSurface = (triangles, grid) => {
   const { cells, dims, origin, cell } = grid;
   const a = new Vector3();
@@ -67,7 +59,6 @@ const markSurface = (triangles, grid) => {
   const point = new Vector3();
 
   const mark = (p) => {
-    // NOTE Index 0 and dims - 1 are the empty border of the flood fill
     const x = Math.min(Math.max(Math.floor((p.x - origin.x) / cell), 0), dims[0] - 3) + 1;
     const y = Math.min(Math.max(Math.floor((p.y - origin.y) / cell), 0), dims[1] - 3) + 1;
     const z = Math.min(Math.max(Math.floor((p.z - origin.z) / cell), 0), dims[2] - 3) + 1;
@@ -92,7 +83,6 @@ const markSurface = (triangles, grid) => {
   }
 };
 
-// NOTE Cells that the outside cannot reach become 1: the inside of closed surfaces
 const fillInside = ({ cells, dims }) => {
   const [nx, ny, nz] = dims;
   const outside = new Uint8Array(cells.length);
@@ -126,7 +116,6 @@ const fillInside = ({ cells, dims }) => {
   });
 };
 
-// NOTE Greedy merge: each box grows along x, then y, then z while all its cells are solid
 const mergeBoxes = ({ cells, dims, origin, cell }) => {
   const [nx, ny, nz] = dims;
   const used = new Uint8Array(cells.length);
@@ -164,7 +153,6 @@ const mergeBoxes = ({ cells, dims, origin, cell }) => {
           }
         }
 
-        // NOTE [min x, y, z, max x, y, z]
         boxes.push(
           [x - 1, y - 1, z - 1, x1 - 1, y1 - 1, z1 - 1].map(
             (value, axis) => origin.getComponent(axis % 3) + value * cell,
@@ -180,7 +168,6 @@ const mergeBoxes = ({ cells, dims, origin, cell }) => {
 const voxelBoxes = (triangles, bounds, resolution) => {
   const size = bounds.getSize(new Vector3());
   const cell = Math.max(size.x, size.y, size.z) / resolution;
-  // NOTE One empty border cell on each side
   const dims = [size.x, size.y, size.z].map((side) => Math.max(1, Math.ceil(side / cell)) + 2);
   const cells = new Uint8Array(dims[0] * dims[1] * dims[2]);
   const grid = { cells, dims, origin: bounds.min, cell };
@@ -195,7 +182,6 @@ const volumeOf = (box) => (box[3] - box[0]) * (box[4] - box[1]) * (box[5] - box[
 
 const unionOf = (a, b) => a.map((value, axis) => (axis < 3 ? Math.min : Math.max)(value, b[axis]));
 
-// NOTE Joins the two boxes whose union adds the least volume, until limit boxes stay
 const joinBoxes = (boxes, limit) => {
   const list = boxes.map((box) => ({ box, volume: volumeOf(box) }));
 
@@ -217,7 +203,6 @@ const joinBoxes = (boxes, limit) => {
   return list.map(({ box }) => box);
 };
 
-// NOTE Boxes { center, size } in the space of the triangles, at most MAX_COLLIDER_BOXES. No triangles: no boxes.
 export const fitColliderBoxes = (triangles) => {
   const bounds = new Box3();
   const point = new Vector3();
