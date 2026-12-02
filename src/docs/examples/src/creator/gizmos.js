@@ -37,6 +37,8 @@ const clickDistance = 4;
 const gizmoModes = [
   { mode: 'translate', size: 1.0 },
   { mode: 'rotate', size: 1.5 },
+  // Larger than translate so the scale handles sit outside the translate arrows
+  { mode: 'scale', size: 2.4 },
 ];
 
 const transformTypes = [
@@ -51,6 +53,16 @@ const transformTypes = [
   'File: Volume',
 ];
 const canRotate = (type) => type !== 'Force: Point';
+const canScale = (type) => type !== 'Force: Point';
+
+const sameScale = (a, b) => Math.abs(a - b) < 1e-6;
+
+const uniformScale = (scale) => {
+  scale.setScalar(
+    sameScale(scale.x, scale.y) ? scale.z : sameScale(scale.x, scale.z) ? scale.y : scale.x
+  );
+  return scale.x;
+};
 
 const ring = (radii, a, b, offset = new Three.Vector3()) =>
   Array.from({ length: ringSegments * 2 }, (_, index) => {
@@ -188,10 +200,17 @@ const placeNode = (object, node) => {
     return;
   }
 
-  const { position = [0, 0, 0], rotation = [0, 0, 0] } = node.params;
+  const { position = [0, 0, 0], rotation = [0, 0, 0], scale = [1, 1, 1] } = node.params;
 
   object.position.fromArray(position);
   object.rotation.set(...rotation.map((degrees) => Three.MathUtils.degToRad(degrees)), 'XYZ');
+
+  if (canScale(node.type)) {
+    // Accepts [x, y, z] or a single number (uniform)
+    object.scale.fromArray(Array.isArray(scale) ? scale : [scale, scale, scale]);
+  } else {
+    object.scale.set(1, 1, 1);
+  }
 };
 
 export const colliderIndexOf = (graph, index) => {
@@ -450,6 +469,7 @@ export const createNodeGizmos = ({ onTransform, onSelect = () => {} }) => {
           ),
         }
       : {}),
+    ...(canScale(type) ? { scale: uniformScale(object.scale) } : {}),
   });
 
   gizmos.forEach((gizmo) => {
@@ -507,7 +527,12 @@ export const createNodeGizmos = ({ onTransform, onSelect = () => {} }) => {
     gizmos.forEach((gizmo) => {
       const { object, type } = nodes[selected] ?? {};
 
-      if (object && (gizmo.mode === 'translate' || canRotate(type))) {
+      const allowed =
+        gizmo.mode === 'translate' ||
+        (gizmo.mode === 'rotate' && canRotate(type)) ||
+        (gizmo.mode === 'scale' && canScale(type));
+
+      if (object && allowed) {
         gizmo.attach(object);
       } else {
         gizmo.detach();
