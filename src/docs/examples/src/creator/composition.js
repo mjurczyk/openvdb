@@ -154,10 +154,12 @@ export const nodeAt = (source, offset) => {
   return index === -1 ? null : index;
 };
 
-const transformDigits = { position: 3, rotation: 1 };
+const transformDigits = { position: 3, rotation: 1, scale: 3 };
 
+const formatNumber = (value, digits) =>
+  String(Number(value.toFixed(digits)))
 const formatVector = (values, digits) =>
-  `[${values.map((value) => String(Number(value.toFixed(digits)))).join(', ')}]`;
+  `[${values.map((value) => formatNumber(value, digits)).join(', ')}]`;
 
 const setAttribute = (source, element, name, text) => {
   const attribute = `${name}={${text}}`;
@@ -184,7 +186,7 @@ export const setTransform = (source, index, type, transform) =>
     }
 
     const digits = transformDigits[name];
-    const value = formatVector(values, digits);
+    const value = (typeof values === 'number') ? formatNumber(values, digits) : formatVector(values, digits);
     const current = element.props[name] ?? [0, 0, 0];
 
     return isVector(current) && formatVector(current, digits) === value
